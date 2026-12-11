@@ -12,9 +12,24 @@ use crate::protocol_registry::{
 use crate::providers::ChatMessage;
 use anyhow::{anyhow, Context, Result};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const MIN_GATEWAY_TURN_TIMEOUT_SECS: u64 = 30;
+const GATEWAY_TURN_TIMEOUT_SCALE_CAP: u64 = 4;
+
+/// Same budget as channel dispatch: `message_timeout_secs * min(max_tool_iterations, 4)`.
+fn gateway_turn_timeout_secs(config: &Config) -> u64 {
+    let base = config
+        .channels_config
+        .message_timeout_secs
+        .max(MIN_GATEWAY_TURN_TIMEOUT_SECS);
+    let iterations = config.agent.max_tool_iterations.max(1) as u64;
+    let scale = iterations.min(GATEWAY_TURN_TIMEOUT_SCALE_CAP);
+    base.saturating_mul(scale)
+}
 
 /// Config for one Web/API turn. Model overrides always apply.
 /// `bounded_dag_live` does not change this (VL-RAO-001).
@@ -128,9 +143,18 @@ pub async fn run_agent_chat(
     seed_prior_messages(&mut agent, &req.messages)?;
     agent.set_cancellation_token(cancellation);
     agent.set_progress_tx(progress_tx);
-    let content = Box::pin(agent.turn(&user_message))
-        .await
-        .context("agent turn failed")?;
+    let turn_budget = gateway_turn_timeout_secs(&effective_config);
+    let turn_fut = Box::pin(agent.turn(&user_message));
+    let content = match tokio::time::timeout(Duration::from_secs(turn_budget), turn_fut).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(e)) => return Err(e).context("agent turn failed"),
+        Err(_) => {
+            anyhow::bail!(
+                "Request timed out while waiting for the model (budget={turn_budget}s). \
+                 Please try again or reduce tool-loop depth."
+            );
+        }
+    };
 
     #[cfg(feature = "ai-protocol")]
     let (selected_model, model_selection_reason) = match agent.last_turn_model() {
@@ -889,5 +913,15 @@ metadata:
         if let (Some(p), Some(e)) = (picker_pos, executed_pos) {
             assert!(e < p, "executed Route must be cited before picker: {msg}");
         }
+    }
+
+    #[test]
+    fn gateway_turn_timeout_matches_channel_scale() {
+        let mut config = Config::default();
+        config.channels_config.message_timeout_secs = 300;
+        config.agent.max_tool_iterations = 64;
+        assert_eq!(gateway_turn_timeout_secs(&config), 300 * 4);
+        config.agent.max_tool_iterations = 2;
+        assert_eq!(gateway_turn_timeout_secs(&config), 600);
     }
 }

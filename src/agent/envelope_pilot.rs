@@ -113,16 +113,28 @@ pub async fn assemble_history_layered_async_with_extra_window(
     Ok(report.messages.into_iter().map(message_to_chat).collect())
 }
 
-fn layered_options(compact_context: bool, context_window: Option<u32>) -> LayeredAssembleOptions {
-    let budget = if compact_context {
+/// Envelope token budget for `assemble_layered`.
+///
+/// Protocol `context_window` wins when known (dynamic per hop/model). The fixed 8192 cap
+/// applies only when the window is unknown **and** `compact_context` requests a small-model trial profile.
+/// Bootstrap/RAG/system-char tightening remains separate (`compact_context` in `loop_` / prompt composer).
+pub(crate) fn envelope_context_budget(
+    compact_context: bool,
+    context_window: Option<u32>,
+) -> ContextBudget {
+    if let Some(window) = context_window.filter(|w| *w > 0) {
+        return ContextBudget::from_capacity(ModelCapacity::new(window, 0), 2);
+    }
+    if compact_context {
         ContextBudget::new(8_192, 0, 1)
-    } else if let Some(window) = context_window.filter(|w| *w > 0) {
-        ContextBudget::from_capacity(ModelCapacity::new(window, 0), 2)
     } else {
         ContextBudget::from_capacity(ModelCapacity::UNKNOWN, 2)
-    };
+    }
+}
+
+fn layered_options(compact_context: bool, context_window: Option<u32>) -> LayeredAssembleOptions {
     LayeredAssembleOptions {
-        budget,
+        budget: envelope_context_budget(compact_context, context_window),
         strategy: AssembleStrategy::Chat,
         ..Default::default()
     }
@@ -322,6 +334,21 @@ pub async fn apply_envelope_pilot_async_with_extra(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_context_window_wins_over_compact_context_8192_pin() {
+        let pinned = envelope_context_budget(true, None);
+        assert_eq!(pinned.max_input_tokens, 8_192);
+        let dynamic = envelope_context_budget(true, Some(131_072));
+        assert!(
+            dynamic.max_input_tokens > 8_192,
+            "compact_context must not override protocol window"
+        );
+        assert_eq!(
+            dynamic.max_input_tokens,
+            envelope_context_budget(false, Some(131_072)).max_input_tokens
+        );
+    }
 
     #[test]
     fn assemble_under_budget_keeps_system_and_active() {

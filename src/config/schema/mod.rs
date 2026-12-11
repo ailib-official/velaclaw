@@ -406,7 +406,7 @@ pub struct AgentConfig {
     /// `0` (default) leaves compaction on the message-count rule only.
     /// A positive value such as `0.75` also calls the same summarizer when a
     /// rough character estimate reaches that fraction. Missing `context_window`
-    /// does not invent a window. This is not the `compact_context` 8192 budget.
+    /// does not invent a window. Envelope 8192 cap applies only when `context_window` is unknown.
     #[serde(default)]
     pub compact_context_ratio: f64,
     /// Optional macro stages. Empty (default) leaves `run_tool_call_loop` unchanged.

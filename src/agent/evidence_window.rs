@@ -1121,7 +1121,9 @@ fn read_failure_fallback_satisfied(
     tokens: &[String],
 ) -> bool {
     read_failure_fallback_allowed(user_text)
-        && cards.iter().any(|card| failed_read_attempt(card, roots, tokens))
+        && cards
+            .iter()
+            .any(|card| failed_read_attempt(card, roots, tokens))
         && cards.iter().any(successful_workspace_listing)
 }
 
@@ -1132,7 +1134,8 @@ pub(crate) fn obligation_gap(
 ) -> Option<String> {
     let tokens = name_tokens(user_text);
     let mut parts = Vec::new();
-    if content_required(user_text) && !read_failure_fallback_satisfied(user_text, cards, roots, &tokens)
+    if content_required(user_text)
+        && !read_failure_fallback_satisfied(user_text, cards, roots, &tokens)
     {
         if each_requested(user_text) {
             let missing = listed_files(cards, roots)
@@ -1455,7 +1458,14 @@ mod tests {
 
     #[test]
     fn read_failure_then_ls_closes_obligation_when_user_allows_fallback() {
-        let mut miss = card("c1", "nonexistent-velaclaw-e2e.txt", false, false, None, "not found");
+        let mut miss = card(
+            "c1",
+            "nonexistent-velaclaw-e2e.txt",
+            false,
+            false,
+            None,
+            "not found",
+        );
         miss.tool = "file_read".into();
         miss.command = "nonexistent-velaclaw-e2e.txt".into();
         miss.targets = vec!["nonexistent-velaclaw-e2e.txt".into()];

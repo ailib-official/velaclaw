@@ -1070,6 +1070,61 @@ fn listed_files(cards: &[EvidenceCard], roots: &[String]) -> Vec<String> {
     out
 }
 
+/// User explicitly allows continuing after a failed read (E2E T3 / RAO-011 recovery path).
+fn read_failure_fallback_allowed(user_text: &str) -> bool {
+    let t = obligation_text(user_text);
+    t.contains("若失败")
+        || t.contains("如果失败")
+        || t.contains("失败则")
+        || t.contains("失败，再")
+        || t.contains("失败后再")
+        || (has_word(t, "fail") && (t.contains("then") || t.contains("再")))
+        || lower_has_phrase(t, "if that fails")
+        || lower_has_phrase(t, "on failure")
+}
+
+fn failed_read_attempt(card: &EvidenceCard, roots: &[String], tokens: &[String]) -> bool {
+    if card.tool != "file_read" || card.success {
+        return false;
+    }
+    if card.targets.iter().any(|target| {
+        under_root(target, roots)
+            || tokens
+                .iter()
+                .any(|token| target.split(['/', '\\']).any(|part| part == token))
+    }) {
+        return true;
+    }
+    tokens
+        .iter()
+        .any(|token| card.command.contains(token.as_str()))
+}
+
+fn successful_workspace_listing(card: &EvidenceCard) -> bool {
+    if !card.success {
+        return false;
+    }
+    match card.tool.as_str() {
+        "glob_search" => true,
+        "shell" => {
+            let cmd = card.command.to_ascii_lowercase();
+            cmd.contains("ls") || cmd.starts_with("dir")
+        }
+        _ => false,
+    }
+}
+
+fn read_failure_fallback_satisfied(
+    user_text: &str,
+    cards: &[EvidenceCard],
+    roots: &[String],
+    tokens: &[String],
+) -> bool {
+    read_failure_fallback_allowed(user_text)
+        && cards.iter().any(|card| failed_read_attempt(card, roots, tokens))
+        && cards.iter().any(successful_workspace_listing)
+}
+
 pub(crate) fn obligation_gap(
     user_text: &str,
     cards: &[EvidenceCard],
@@ -1077,7 +1132,8 @@ pub(crate) fn obligation_gap(
 ) -> Option<String> {
     let tokens = name_tokens(user_text);
     let mut parts = Vec::new();
-    if content_required(user_text) {
+    if content_required(user_text) && !read_failure_fallback_satisfied(user_text, cards, roots, &tokens)
+    {
         if each_requested(user_text) {
             let missing = listed_files(cards, roots)
                 .into_iter()
@@ -1395,6 +1451,20 @@ mod tests {
         let user = "用 file_write 写入 e2e_probe.txt，再用 file_read 读取 e2e_probe.txt";
         assert!(content_required(user));
         assert!(obligation_gap(user, &[read], &[]).is_none());
+    }
+
+    #[test]
+    fn read_failure_then_ls_closes_obligation_when_user_allows_fallback() {
+        let mut miss = card("c1", "nonexistent-velaclaw-e2e.txt", false, false, None, "not found");
+        miss.tool = "file_read".into();
+        miss.command = "nonexistent-velaclaw-e2e.txt".into();
+        miss.targets = vec!["nonexistent-velaclaw-e2e.txt".into()];
+        let mut listed = card("c2", ".", true, false, None, "e2e_probe.txt");
+        listed.tool = "shell".into();
+        listed.command = "ls".into();
+        let user = "用 file_read 读 nonexistent-velaclaw-e2e.txt；若失败，用 shell ls 列出 workspace 根目录";
+        assert!(content_required(user));
+        assert!(obligation_gap(user, &[miss, listed], &[]).is_none());
     }
 
     #[test]

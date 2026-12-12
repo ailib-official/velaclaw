@@ -199,6 +199,8 @@ pub(crate) async fn run_tool_call_loop(
     );
     let mut obligation_retried = false;
     let mut obligation_extra = false;
+    // VL-RAO-013: peer format continue and stage reject continue share one extra slot.
+    let mut correction_extra = false;
 
     let block_retrieve = soft_fail.as_ref().is_some_and(|c| c.block_retrieve_tools);
     let tool_specs: Vec<crate::tools::ToolSpec> = if block_retrieve {
@@ -212,10 +214,16 @@ pub(crate) async fn run_tool_call_loop(
 
     // Extra slots: PolicyDeny writeup, one citation retry, or one obligation retry.
     for iteration in 0..max_iterations.saturating_add(3) {
-        if iteration >= max_iterations && !deny_writeup && !evidence_writeup && !obligation_extra {
+        if iteration >= max_iterations
+            && !deny_writeup
+            && !evidence_writeup
+            && !obligation_extra
+            && !correction_extra
+        {
             break;
         }
         obligation_extra = false;
+        correction_extra = false;
         if cancellation_token
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -581,6 +589,7 @@ pub(crate) async fn run_tool_call_loop(
                     "tool_format_peer_continue: retrying shared loop with catalog peer"
                 );
                 active_model = peer;
+                correction_extra = true;
                 continue;
             }
         }
@@ -660,6 +669,7 @@ pub(crate) async fn run_tool_call_loop(
                 if let Some(observation) = stage_cursor.note_assistant_claim(&final_text) {
                     history.push(ChatMessage::assistant(response_text.clone()));
                     history.push(ChatMessage::user(observation));
+                    correction_extra = true;
                     continue;
                 }
                 if let Some(suffix) = stage_cursor.pointer_suffix() {
@@ -1346,7 +1356,7 @@ mod hitl_prompt_tests {
 
 #[cfg(test)]
 mod loop_e2e_tests {
-    use super::run_tool_call_loop;
+    use super::{run_tool_call_loop, SoftFailLoopCtx};
     use crate::agent::tool_batch::{ToolBatchGateExtras, ToolLoopCompact};
     use crate::observability::NoopObserver;
     use crate::providers::{ChatMessage, ChatRequest, ChatResponse, Provider, ToolCall};
@@ -1359,6 +1369,7 @@ mod loop_e2e_tests {
         seen: Mutex<Vec<Vec<ChatMessage>>>,
         summaries: Mutex<usize>,
         tools_present: Mutex<Vec<bool>>,
+        models_seen: Mutex<Vec<String>>,
     }
 
     impl Script {
@@ -1368,7 +1379,16 @@ mod loop_e2e_tests {
                 seen: Mutex::new(Vec::new()),
                 summaries: Mutex::new(0),
                 tools_present: Mutex::new(Vec::new()),
+                models_seen: Mutex::new(Vec::new()),
             }
+        }
+
+        fn chat_sample_count(&self) -> usize {
+            self.seen.lock().expect("seen").len()
+        }
+
+        fn models_seen(&self) -> Vec<String> {
+            self.models_seen.lock().expect("models").clone()
         }
     }
 
@@ -1388,9 +1408,13 @@ mod loop_e2e_tests {
         async fn chat(
             &self,
             request: ChatRequest<'_>,
-            _model: &str,
+            model: &str,
             _temperature: f64,
         ) -> anyhow::Result<ChatResponse> {
+            self.models_seen
+                .lock()
+                .expect("models")
+                .push(model.to_string());
             self.tools_present
                 .lock()
                 .expect("tools")
@@ -1551,6 +1575,27 @@ mod loop_e2e_tests {
             loop_compact: compact,
             ..ToolBatchGateExtras::default()
         };
+        drive_loop(
+            provider,
+            history,
+            tools,
+            max_iterations,
+            "mock-model",
+            None,
+            &gate,
+        )
+        .await
+    }
+
+    async fn drive_loop(
+        provider: &Script,
+        history: &mut Vec<ChatMessage>,
+        tools: &[Box<dyn Tool>],
+        max_iterations: usize,
+        primary_model: &str,
+        soft_fail: Option<SoftFailLoopCtx<'_>>,
+        gate: &ToolBatchGateExtras,
+    ) -> anyhow::Result<String> {
         let observer = NoopObserver;
         run_tool_call_loop(
             provider,
@@ -1558,7 +1603,7 @@ mod loop_e2e_tests {
             tools,
             &observer,
             "mock",
-            "mock-model",
+            primary_model,
             0.0,
             true,
             None,
@@ -1573,10 +1618,93 @@ mod loop_e2e_tests {
             false,
             render(),
             None,
-            None,
-            Some(&gate),
+            soft_fail,
+            Some(gate),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn peer_continue_on_penultimate_iteration_invokes_peer_model() {
+        let bad = "<tool_call>\nNOT_JSON\n</tool_call>";
+        let provider = Script::new(vec![
+            ChatResponse {
+                text: Some(bad.into()),
+                tool_calls: vec![],
+            },
+            ChatResponse {
+                text: Some("peer fixed answer".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let peers = vec!["peer-catalog".to_string()];
+        let soft_fail = SoftFailLoopCtx {
+            session_key: "test",
+            config: None,
+            #[cfg(feature = "ai-protocol")]
+            host_decide: None,
+            surface: velaclaw_agent_runtime::SoftFailSurface::Cli,
+            peer_logical_ids: &peers,
+            model_routes: &[],
+            session_model: None,
+            probe: None,
+            hop_tool_accum: None,
+            block_retrieve_tools: false,
+        };
+        let mut history = vec![ChatMessage::user("Run one tool.")];
+        let reply = drive_loop(
+            &provider,
+            &mut history,
+            &[],
+            1,
+            "primary-model",
+            Some(soft_fail),
+            &ToolBatchGateExtras::default(),
+        )
+        .await
+        .expect("peer continue must sample after the last allowed iteration");
+        assert_eq!(reply, "peer fixed answer");
+        assert_eq!(provider.chat_sample_count(), 2);
+        assert_eq!(
+            provider.models_seen(),
+            vec!["primary-model".to_string(), "peer-catalog".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_reject_on_penultimate_iteration_resamples_after_observation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let artifact = dir.path().join("gathered.txt");
+        std::fs::write(&artifact, "ok").expect("artifact");
+        let stages = vec![crate::config::MacroStageConfig {
+            name: "gather materials".into(),
+            artifact: artifact.display().to_string(),
+            check: crate::config::MacroStageCheckKind::PathExists,
+            needle: String::new(),
+        }];
+        let gate = ToolBatchGateExtras {
+            macro_stages: stages,
+            ..ToolBatchGateExtras::default()
+        };
+        let provider = Script::new(vec![
+            ChatResponse {
+                text: Some("stage_done: write the note\nToo early.".into()),
+                tool_calls: vec![],
+            },
+            ChatResponse {
+                text: Some("stage_done: gather materials\nGather complete.".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let mut history = vec![ChatMessage::user("Finish the staged work.")];
+        let reply = drive_loop(&provider, &mut history, &[], 1, "mock-model", None, &gate)
+            .await
+            .expect("stage reject must resample after the last allowed iteration");
+        assert!(reply.contains("Gather complete."));
+        assert_eq!(provider.chat_sample_count(), 2);
+        assert!(history
+            .iter()
+            .any(|m| m.role == "user" && m.content.contains("does not match the current stage")));
     }
 
     #[tokio::test]

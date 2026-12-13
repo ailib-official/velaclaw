@@ -632,6 +632,22 @@ fn is_name_cont(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
 }
 
+fn trim_path_trailing_punctuation(mut path: String) -> String {
+    while let Some(last) = path.chars().last() {
+        if last.is_ascii_whitespace()
+            || matches!(
+                last,
+                '.' | ':' | ',' | ';' | ')' | ']' | '；' | '，' | '。' | '：'
+            )
+        {
+            path.pop();
+        } else {
+            break;
+        }
+    }
+    path
+}
+
 /// Absolute paths written in `text`. Components containing `..` are dropped.
 pub(crate) fn absolute_paths_in(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
@@ -643,17 +659,21 @@ pub(crate) fn absolute_paths_in(text: &str) -> Vec<String> {
             || matches!(bytes[i - 1], b'"' | b'\'' | b'=' | b'(' | b'[');
         if bytes[i] == b'/' && boundary {
             let start = i;
-            i += 1;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b',' | b';' | b')' | b']')
-            {
-                i += 1;
+            let rest = &text[start..];
+            let mut end = start;
+            for ch in rest.chars() {
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '"' | '\'' | ',' | ';' | ')' | ']' | '；' | '，' | '。' | '：'
+                    )
+                {
+                    break;
+                }
+                end += ch.len_utf8();
             }
-            let mut path = text[start..i].to_string();
-            while path.ends_with(['.', ':', ',']) {
-                path.pop();
-            }
+            i = end;
+            let path = trim_path_trailing_punctuation(text[start..end].to_string());
             if path.len() > 1 && !path.split('/').any(|part| part == "..") && !out.contains(&path) {
                 out.push(path);
             }
@@ -1083,7 +1103,18 @@ fn read_failure_fallback_allowed(user_text: &str) -> bool {
         || lower_has_phrase(t, "on failure")
 }
 
-fn failed_read_attempt(card: &EvidenceCard, roots: &[String], tokens: &[String]) -> bool {
+fn workspace_list_after_fail(user_text: &str) -> bool {
+    let t = obligation_text(user_text);
+    (t.contains('列') || t.contains("列出") || has_word(t, "list"))
+        && (t.contains("workspace") || t.contains("工作区") || t.contains("根目录"))
+}
+
+fn failed_read_attempt(
+    card: &EvidenceCard,
+    roots: &[String],
+    tokens: &[String],
+    user_text: &str,
+) -> bool {
     if card.tool != "file_read" || card.success {
         return false;
     }
@@ -1095,18 +1126,37 @@ fn failed_read_attempt(card: &EvidenceCard, roots: &[String], tokens: &[String])
     }) {
         return true;
     }
-    tokens
+    if tokens
         .iter()
         .any(|token| card.command.contains(token.as_str()))
+    {
+        return true;
+    }
+    for path in absolute_paths_in(obligation_text(user_text)) {
+        if card.command.contains(&path)
+            || card.targets.iter().any(|t| t == &path || t.contains(&path))
+        {
+            return true;
+        }
+        if let Some(leaf) = path.rsplit('/').next().filter(|s| !s.is_empty()) {
+            if card.command.contains(leaf) || card.targets.iter().any(|t| t.contains(leaf)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn successful_workspace_listing(card: &EvidenceCard) -> bool {
+fn successful_workspace_listing(card: &EvidenceCard, list_after_fail: bool) -> bool {
     if !card.success {
         return false;
     }
     match card.tool.as_str() {
         "glob_search" => true,
         "shell" => {
+            if list_after_fail {
+                return true;
+            }
             let cmd = card.command.to_ascii_lowercase();
             cmd.contains("ls") || cmd.starts_with("dir")
         }
@@ -1120,11 +1170,19 @@ fn read_failure_fallback_satisfied(
     roots: &[String],
     tokens: &[String],
 ) -> bool {
-    read_failure_fallback_allowed(user_text)
-        && cards
-            .iter()
-            .any(|card| failed_read_attempt(card, roots, tokens))
-        && cards.iter().any(successful_workspace_listing)
+    if !read_failure_fallback_allowed(user_text) {
+        return false;
+    }
+    let had_failed = cards
+        .iter()
+        .any(|card| failed_read_attempt(card, roots, tokens, user_text));
+    if !had_failed {
+        return false;
+    }
+    if workspace_list_after_fail(user_text) {
+        return cards.iter().any(|c| successful_workspace_listing(c, true));
+    }
+    true
 }
 
 pub(crate) fn obligation_gap(
@@ -1405,6 +1463,12 @@ mod tests {
     }
 
     #[test]
+    fn absolute_paths_strip_cjk_punctuation_after_path() {
+        let paths = absolute_paths_in("读取 /nonexistent/path-velaclaw-e2e；若失败");
+        assert_eq!(paths, vec!["/nonexistent/path-velaclaw-e2e".to_string()]);
+    }
+
+    #[test]
     fn listed_name_token_admits_that_directory_only() {
         let roots = roots_from_observation(
             "Inspect proj-alpha",
@@ -1454,6 +1518,28 @@ mod tests {
         let user = "用 file_write 写入 e2e_probe.txt，再用 file_read 读取 e2e_probe.txt";
         assert!(content_required(user));
         assert!(obligation_gap(user, &[read], &[]).is_none());
+    }
+
+    #[test]
+    fn absolute_path_read_fail_then_shell_lists_closes_obligation() {
+        let mut miss = card(
+            "c1",
+            "/nonexistent/path-velaclaw-e2e",
+            false,
+            false,
+            None,
+            "not found",
+        );
+        miss.tool = "file_read".into();
+        miss.command = "/nonexistent/path-velaclaw-e2e".into();
+        miss.targets = vec!["/nonexistent/path-velaclaw-e2e".into()];
+        let mut listed = card("c2", ".", true, false, None, "e2e_probe.txt");
+        listed.tool = "shell".into();
+        listed.command = "pwd".into();
+        let user = "读取文件 /nonexistent/path-velaclaw-e2e；若失败，再列 workspace 根目录并说明。";
+        let roots = initial_read_roots(user);
+        assert!(content_required(user));
+        assert!(obligation_gap(user, &[miss, listed], &roots).is_none());
     }
 
     #[test]

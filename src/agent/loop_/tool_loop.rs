@@ -359,8 +359,14 @@ pub(crate) async fn run_tool_call_loop(
                             arguments: c.arguments,
                         })
                         .collect();
-                    let assistant_history_content = if !resp.tool_calls.is_empty() {
-                        build_native_assistant_history(&response_text, &resp.tool_calls)
+                    let native_unusable = native_tool_calls_unusable(&resp.tool_calls);
+                    let mut native_calls = resp.tool_calls;
+                    if native_unusable && !calls.is_empty() {
+                        // Dispatcher already fell back to text/DSML; do not index admissions by bad native JSON.
+                        native_calls = vec![];
+                    }
+                    let assistant_history_content = if !native_calls.is_empty() {
+                        build_native_assistant_history(&response_text, &native_calls)
                     } else if !calls.is_empty() {
                         let synthetic: Vec<ToolCall> = calls
                             .iter()
@@ -387,7 +393,7 @@ pub(crate) async fn run_tool_call_loop(
                         parsed_text,
                         calls,
                         assistant_history_content,
-                        resp.tool_calls,
+                        native_calls,
                     )
                 } else {
                     let response_text = resp.text_or_empty().to_string();
@@ -397,24 +403,59 @@ pub(crate) async fn run_tool_call_loop(
                     // this ensures we support both native and prompt-guided models.
                     let mut calls = parse_structured_tool_calls(&resp.tool_calls);
                     let mut parsed_text = String::new();
+                    let mut native_calls = resp.tool_calls;
+                    let native_unusable = native_tool_calls_unusable(&native_calls);
 
-                    if calls.is_empty() {
+                    if native_unusable {
+                        // Malformed native JSON must not block DSML/XML text fallback, but when
+                        // there is no text fallback keep native_calls so admission can emit errors.
                         let (fallback_text, fallback_calls) = parse_tool_calls(&response_text);
                         if !fallback_text.is_empty() {
                             parsed_text = fallback_text;
                         }
-                        calls = fallback_calls;
+                        if !fallback_calls.is_empty() {
+                            calls = fallback_calls;
+                            native_calls = vec![];
+                        }
+                    } else if calls.is_empty() {
+                        let (fallback_text, fallback_calls) = parse_tool_calls(&response_text);
+                        if !fallback_text.is_empty() {
+                            parsed_text = fallback_text;
+                        }
+                        if !fallback_calls.is_empty() {
+                            calls = fallback_calls;
+                        }
                     }
 
                     // Preserve native tool call IDs in assistant history so role=tool
                     // follow-up messages can reference the exact call id.
-                    let assistant_history_content = if resp.tool_calls.is_empty() {
-                        response_text.clone()
+                    let assistant_history_content = if native_calls.is_empty() {
+                        if calls.is_empty() {
+                            response_text.clone()
+                        } else {
+                            let synthetic: Vec<ToolCall> = calls
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| ToolCall {
+                                    id: format!("text_tool_{i}"),
+                                    name: c.name.clone(),
+                                    arguments: c.arguments.to_string(),
+                                })
+                                .collect();
+                            let history_text = if parsed_text.is_empty() {
+                                response_text.as_str()
+                            } else {
+                                parsed_text.as_str()
+                            };
+                            if text_tool_result_history {
+                                build_assistant_history_with_tool_calls(history_text, &synthetic)
+                            } else {
+                                build_native_assistant_history(history_text, &synthetic)
+                            }
+                        }
                     } else {
-                        build_native_assistant_history(&response_text, &resp.tool_calls)
+                        build_native_assistant_history(&response_text, &native_calls)
                     };
-
-                    let native_calls = resp.tool_calls;
                     (
                         response_text,
                         parsed_text,
@@ -766,6 +807,12 @@ pub(crate) async fn run_tool_call_loop(
                     Some(crate::agent::graph_scheduler::RETRIEVE_SUBSTITUTE_BLOCKED.into());
                 continue;
             }
+            if let Some(native) = native_tool_calls.get(i) {
+                if native_tool_arguments_invalid(native) {
+                    skip_outputs[i] = Some("invalid tool arguments JSON".into());
+                    continue;
+                }
+            }
             let is_shell = call.name.eq_ignore_ascii_case("shell");
             let args_text = call.arguments.to_string();
             let command = crate::agent::evidence_window::command_text(&args_text);
@@ -973,6 +1020,14 @@ pub(crate) async fn run_tool_call_loop(
     };
     history.push(ChatMessage::assistant(session_reply.clone()));
     Ok(session_reply)
+}
+
+fn native_tool_arguments_invalid(tool_call: &ToolCall) -> bool {
+    serde_json::from_str::<serde_json::Value>(&tool_call.arguments).is_err()
+}
+
+fn native_tool_calls_unusable(tool_calls: &[ToolCall]) -> bool {
+    !tool_calls.is_empty() && tool_calls.iter().all(native_tool_arguments_invalid)
 }
 
 const TOOL_ITERATION_CAP_MARK: &str = "tool iterations. This reply is incomplete.";
@@ -1461,6 +1516,13 @@ mod loop_e2e_tests {
                 });
             }
             Ok(replies.remove(0))
+        }
+
+        fn capabilities(&self) -> crate::providers::traits::ProviderCapabilities {
+            crate::providers::traits::ProviderCapabilities {
+                native_tool_calling: true,
+                ..crate::providers::traits::ProviderCapabilities::default()
+            }
         }
     }
 
@@ -2269,6 +2331,40 @@ mod loop_e2e_tests {
             "retry sample keeps the turn open"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_native_arguments_emits_tool_error() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Script::new(vec![
+            ChatResponse {
+                text: Some(String::new()),
+                tool_calls: vec![ToolCall {
+                    id: "bad".into(),
+                    name: "file_read".into(),
+                    arguments: "not-json".into(),
+                }],
+            },
+            ChatResponse {
+                text: Some("Recovered.".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountTool {
+            hits: Arc::clone(&hits),
+        })];
+        let mut history = vec![ChatMessage::user("Read the note.")];
+        let reply = drive(&provider, &mut history, &tools, 4, None)
+            .await
+            .expect("invalid args");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(reply, "Recovered.");
+        assert!(
+            history
+                .iter()
+                .any(|m| m.content.contains("invalid tool arguments JSON")),
+            "{history:?}"
+        );
     }
 
     #[tokio::test]

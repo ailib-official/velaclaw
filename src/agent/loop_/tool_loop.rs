@@ -766,6 +766,12 @@ pub(crate) async fn run_tool_call_loop(
                     Some(crate::agent::graph_scheduler::RETRIEVE_SUBSTITUTE_BLOCKED.into());
                 continue;
             }
+            if let Some(native) = native_tool_calls.get(i) {
+                if serde_json::from_str::<serde_json::Value>(&native.arguments).is_err() {
+                    skip_outputs[i] = Some("invalid tool arguments JSON".into());
+                    continue;
+                }
+            }
             let is_shell = call.name.eq_ignore_ascii_case("shell");
             let args_text = call.arguments.to_string();
             let command = crate::agent::evidence_window::command_text(&args_text);
@@ -1461,6 +1467,13 @@ mod loop_e2e_tests {
                 });
             }
             Ok(replies.remove(0))
+        }
+
+        fn capabilities(&self) -> crate::providers::traits::ProviderCapabilities {
+            crate::providers::traits::ProviderCapabilities {
+                native_tool_calling: true,
+                ..crate::providers::traits::ProviderCapabilities::default()
+            }
         }
     }
 
@@ -2269,6 +2282,40 @@ mod loop_e2e_tests {
             "retry sample keeps the turn open"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_native_arguments_emits_tool_error() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Script::new(vec![
+            ChatResponse {
+                text: Some(String::new()),
+                tool_calls: vec![ToolCall {
+                    id: "bad".into(),
+                    name: "file_read".into(),
+                    arguments: "not-json".into(),
+                }],
+            },
+            ChatResponse {
+                text: Some("Recovered.".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountTool {
+            hits: Arc::clone(&hits),
+        })];
+        let mut history = vec![ChatMessage::user("Read the note.")];
+        let reply = drive(&provider, &mut history, &tools, 4, None)
+            .await
+            .expect("invalid args");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(reply, "Recovered.");
+        assert!(
+            history
+                .iter()
+                .any(|m| m.content.contains("invalid tool arguments JSON")),
+            "{history:?}"
+        );
     }
 
     #[tokio::test]

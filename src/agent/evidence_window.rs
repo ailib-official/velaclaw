@@ -469,7 +469,7 @@ fn reply_dates_miss_cards(reply: &str, cited: &[String], cards: &[EvidenceCard])
             return true;
         };
         if card.end.is_none() {
-            return true;
+            return false;
         }
         dates
             .iter()
@@ -1442,6 +1442,28 @@ mod tests {
         let user = "Read the note.";
         assert!(citation_issue("读取成功 [c2]", user, &cards).is_some());
         assert!(citation_issue("读取成功 [c1][c2]", user, &cards).is_none());
+    }
+
+    #[test]
+    fn citation_allows_date_in_reply_when_cited_card_undated() {
+        let cards = vec![card("c1", "/tmp/a.txt", true, false, None, "hello")];
+        let user = "Read the note.";
+        assert!(citation_issue("On 2026-09-29 the note says hello [c1]", user, &cards).is_none());
+    }
+
+    #[test]
+    fn citation_rejects_date_outside_bounded_card() {
+        let mut bounded = card(
+            "c1",
+            "/tmp/a.txt",
+            true,
+            false,
+            Some("2026-08-01"),
+            "august",
+        );
+        bounded.end = Some("2026-08-31".into());
+        let user = "Read August log.";
+        assert!(citation_issue("On 2026-09-15 it failed [c1]", user, &[bounded]).is_some());
     }
 
     #[test]

@@ -742,9 +742,9 @@ pub(crate) async fn run_tool_call_loop(
             last_visible = visible_text.clone();
         }
 
-        // VL-RAO-009/010: a writeup sample may not run tools. A tool call here is dropped.
+        // VL-RAO-009/010/014: a writeup sample may not run tools. A tool call here is dropped.
         if deny_writeup || evidence_writeup {
-            return Ok(visible_text.trim().to_string());
+            return Ok(finish_writeup_sample_reply(&visible_text, &last_visible));
         }
 
         // Execute tool calls and build results. `individual_results` tracks per-call output so
@@ -962,6 +962,22 @@ pub(crate) async fn run_tool_call_loop(
 }
 
 const TOOL_ITERATION_CAP_MARK: &str = "tool iterations. This reply is incomplete.";
+
+/// VL-RAO-014: prose-only writeup samples must not return an empty success when the model
+/// emits tool calls; fall back to earlier visible text from the same turn when possible.
+const WRITEUP_SAMPLE_TOOL_CALL_NOTICE: &str = "Write-up round must answer in prose from prior observations; tool calls on this sample are ignored.";
+
+fn finish_writeup_sample_reply(visible_text: &str, last_visible: &str) -> String {
+    let trimmed = visible_text.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let prior = last_visible.trim();
+    if !prior.is_empty() {
+        return prior.to_string();
+    }
+    WRITEUP_SAMPLE_TOOL_CALL_NOTICE.to_string()
+}
 
 /// True when `text` is the incomplete reply from the tool-iteration bound.
 pub(crate) fn reply_hit_tool_iteration_cap(text: &str) -> bool {
@@ -1866,7 +1882,11 @@ mod loop_e2e_tests {
     async fn policy_deny_writeup_does_not_run_another_shell() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = Script::new(vec![
-            call("shell", r#"{"command":"echo unsafe"}"#),
+            call_with_text(
+                "shell",
+                r#"{"command":"echo unsafe"}"#,
+                "Policy blocked the command.",
+            ),
             call("shell", r#"{"command":"echo again"}"#),
         ]);
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingShell {
@@ -1877,7 +1897,34 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 6, None)
             .await
             .expect("writeup drops the shell");
-        assert!(reply.is_empty(), "{reply}");
+        assert!(reply.contains("Policy blocked the command."), "{reply}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn evidence_writeup_sample_with_tool_call_returns_fallback() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Script::new(vec![
+            call_with_text(
+                "shell",
+                r#"{"command":"head -5 /tmp/note.txt"}"#,
+                "Reading sample.",
+            ),
+            ChatResponse {
+                text: Some("全部完成 [c1]".into()),
+                tool_calls: vec![],
+            },
+            call("shell", r#"{"command":"cat /tmp/note.txt"}"#),
+        ]);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(SeqShell {
+            runs: Arc::clone(&runs),
+            outputs: Mutex::new(vec![(true, "one line".into())]),
+        })];
+        let mut history = vec![ChatMessage::user("Read the note.")];
+        let reply = drive(&provider, &mut history, &tools, 6, None)
+            .await
+            .expect("citation writeup with tool call");
+        assert!(reply.contains("Reading sample."), "{reply}");
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

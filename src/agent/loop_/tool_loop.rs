@@ -756,7 +756,7 @@ pub(crate) async fn run_tool_call_loop(
         let mut skip_outputs: Vec<Option<String>> = vec![None; tool_calls.len()];
         let mut runnable: Vec<ParsedToolCall> = Vec::new();
         let mut runnable_idx: Vec<usize> = Vec::new();
-        let mut admitted_targets: Vec<Vec<String>> = Vec::new();
+        let mut admitted_commands: Vec<String> = Vec::new();
         for (i, call) in tool_calls.iter().enumerate() {
             if block_retrieve
                 && crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name)
@@ -770,12 +770,8 @@ pub(crate) async fn run_tool_call_loop(
             let command = crate::agent::evidence_window::command_text(&args_text);
             let targets = crate::agent::evidence_window::targets_in(&command);
             if !crate::agent::evidence_window::command_is_truncated(&command)
-                && !targets.is_empty()
-                && admitted_targets.iter().any(|seen| {
-                    targets
-                        .iter()
-                        .any(|target| seen.iter().any(|have| have == target))
-                })
+                && !command.trim().is_empty()
+                && admitted_commands.iter().any(|seen| seen == &command)
             {
                 skip_outputs[i] = Some("already covered by an earlier call in this batch".into());
                 continue;
@@ -803,9 +799,10 @@ pub(crate) async fn run_tool_call_loop(
             }
             runnable.push(call.clone());
             runnable_idx.push(i);
-            if !targets.is_empty() && !crate::agent::evidence_window::command_is_truncated(&command)
+            if !command.trim().is_empty()
+                && !crate::agent::evidence_window::command_is_truncated(&command)
             {
-                admitted_targets.push(targets);
+                admitted_commands.push(command);
             }
             if crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name) {
                 if let Some(ctx) = soft_fail.as_ref() {
@@ -2092,6 +2089,28 @@ mod loop_e2e_tests {
         let last = seen.last().expect("writeup sample");
         assert!(last.iter().any(|m| m.content.contains("[evidence-cards]")));
         assert!(last.iter().any(|m| m.content.contains("window: undated")));
+    }
+
+    #[tokio::test]
+    async fn batch_distinct_shell_commands_on_same_path_both_run() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Script::new(vec![
+            call("shell", r#"{"command":"cat /tmp/note.txt"}"#),
+            call("shell", r#"{"command":"rg hello /tmp/note.txt"}"#),
+            ChatResponse {
+                text: Some("done [c1][c2]".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(SeqShell {
+            runs: Arc::clone(&runs),
+            outputs: Mutex::new(vec![(true, "hello".into()), (true, "hello".into())]),
+        })];
+        let mut history = vec![ChatMessage::user("Read the note.")];
+        let reply = drive(&provider, &mut history, &tools, 6, None)
+            .await
+            .expect("distinct commands");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2, "{reply}");
     }
 
     #[tokio::test]

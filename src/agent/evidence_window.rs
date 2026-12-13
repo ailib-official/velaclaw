@@ -82,6 +82,30 @@ pub(crate) fn command_text(arguments: &str) -> String {
     arguments.to_string()
 }
 
+fn command_tokens_normalized(command: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .to_string()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn commands_match_for_coverage(card_command: &str, new_command: &str) -> bool {
+    let a = command_tokens_normalized(card_command);
+    let b = command_tokens_normalized(new_command);
+    if a == b {
+        return true;
+    }
+    if b.len() < a.len() {
+        return false;
+    }
+    b[..a.len()] == a[..]
+}
+
 pub(crate) fn command_is_truncated(command: &str) -> bool {
     command.split_whitespace().any(|token| {
         let bare = token.trim_matches(|c| c == '"' || c == '\'' || c == '`');
@@ -91,6 +115,10 @@ pub(crate) fn command_is_truncated(command: &str) -> bool {
     })
 }
 
+fn looks_like_path_token(bare: &str) -> bool {
+    bare.contains('/') || bare.starts_with("./") || bare.starts_with("../") || bare.starts_with('~')
+}
+
 pub(crate) fn targets_in(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     for token in command.split_whitespace() {
@@ -98,7 +126,7 @@ pub(crate) fn targets_in(command: &str) -> Vec<String> {
         if bare.starts_with('-') || bare.is_empty() {
             continue;
         }
-        if (bare.contains('/') || bare.contains('.')) && !out.iter().any(|seen| seen == bare) {
+        if looks_like_path_token(bare) && !out.iter().any(|seen| seen == bare) {
             out.push(bare.to_string());
         }
     }
@@ -320,9 +348,17 @@ pub(crate) fn covered_by<'a>(cards: &'a [EvidenceCard], arguments: &str) -> Opti
         if card.truncated || !card.success || !same_target(card, &targets) {
             return None;
         }
+        if !commands_match_for_coverage(&card.command, &command) {
+            return None;
+        }
         if let Some(asked) = &asked_start {
             if card.start.as_ref().is_some_and(|start| asked < start) {
                 return None;
+            }
+            if let Some(card_end) = card.end.as_deref() {
+                if day_of(asked) > day_of(card_end) {
+                    return None;
+                }
             }
         }
         Some(card.id.as_str())
@@ -1418,6 +1454,32 @@ mod tests {
         assert!(pack.contains("window: undated"));
         assert!(!pack.contains("window: since 2026-09-29"));
         assert!(citation_issue("the note says hello [c1]", user, &cards).is_none());
+    }
+
+    #[test]
+    fn targets_in_ignores_bare_version_tokens() {
+        let targets = targets_in("python3.12 -m pip install foo");
+        assert!(targets.is_empty());
+        let paths = targets_in("rg needle /tmp/note.txt");
+        assert_eq!(paths, vec!["/tmp/note.txt"]);
+    }
+
+    #[test]
+    fn covered_by_rejects_command_after_card_end() {
+        let mut bounded = card(
+            "c1",
+            "/data/log.txt",
+            true,
+            false,
+            Some("2026-01-01"),
+            "jan",
+        );
+        bounded.end = Some("2026-01-31".into());
+        let cards = vec![bounded];
+        let after = r#"{"command":"grep err /data/log.txt 2026-02-15"}"#;
+        assert_eq!(covered_by(&cards, after), None);
+        let inside = r#"{"command":"cat /data/log.txt 2026-01-15"}"#;
+        assert_eq!(covered_by(&cards, inside), Some("c1"));
     }
 
     #[test]

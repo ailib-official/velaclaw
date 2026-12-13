@@ -756,7 +756,7 @@ pub(crate) async fn run_tool_call_loop(
         let mut skip_outputs: Vec<Option<String>> = vec![None; tool_calls.len()];
         let mut runnable: Vec<ParsedToolCall> = Vec::new();
         let mut runnable_idx: Vec<usize> = Vec::new();
-        let mut admitted_commands: Vec<String> = Vec::new();
+        let mut admitted_batch: Vec<String> = Vec::new();
         for (i, call) in tool_calls.iter().enumerate() {
             if block_retrieve
                 && crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name)
@@ -768,9 +768,10 @@ pub(crate) async fn run_tool_call_loop(
             let is_shell = call.name.eq_ignore_ascii_case("shell");
             let args_text = call.arguments.to_string();
             let command = crate::agent::evidence_window::command_text(&args_text);
-            if !crate::agent::evidence_window::command_is_truncated(&command)
+            if is_shell
+                && !crate::agent::evidence_window::command_is_truncated(&command)
                 && !command.trim().is_empty()
-                && admitted_commands.iter().any(|seen| seen == &command)
+                && admitted_batch.iter().any(|seen| seen == &command)
             {
                 skip_outputs[i] = Some("already covered by an earlier call in this batch".into());
                 continue;
@@ -798,10 +799,11 @@ pub(crate) async fn run_tool_call_loop(
             }
             runnable.push(call.clone());
             runnable_idx.push(i);
-            if !command.trim().is_empty()
+            if is_shell
+                && !command.trim().is_empty()
                 && !crate::agent::evidence_window::command_is_truncated(&command)
             {
-                admitted_commands.push(command);
+                admitted_batch.push(command);
             }
             if crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name) {
                 if let Some(ctx) = soft_fail.as_ref() {

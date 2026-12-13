@@ -95,7 +95,15 @@ fn command_tokens_normalized(command: &str) -> Vec<String> {
 }
 
 fn commands_match_for_coverage(card_command: &str, new_command: &str) -> bool {
-    command_tokens_normalized(card_command) == command_tokens_normalized(new_command)
+    let a = command_tokens_normalized(card_command);
+    let b = command_tokens_normalized(new_command);
+    if a == b {
+        return true;
+    }
+    if b.len() < a.len() {
+        return false;
+    }
+    b[..a.len()] == a[..]
 }
 
 pub(crate) fn command_is_truncated(command: &str) -> bool {
@@ -1470,7 +1478,7 @@ mod tests {
         let cards = vec![bounded];
         let after = r#"{"command":"grep err /data/log.txt 2026-02-15"}"#;
         assert_eq!(covered_by(&cards, after), None);
-        let inside = r#"{"command":"grep err /data/log.txt 2026-01-15"}"#;
+        let inside = r#"{"command":"cat /data/log.txt 2026-01-15"}"#;
         assert_eq!(covered_by(&cards, inside), Some("c1"));
     }
 

@@ -768,7 +768,6 @@ pub(crate) async fn run_tool_call_loop(
             let is_shell = call.name.eq_ignore_ascii_case("shell");
             let args_text = call.arguments.to_string();
             let command = crate::agent::evidence_window::command_text(&args_text);
-            let targets = crate::agent::evidence_window::targets_in(&command);
             if !crate::agent::evidence_window::command_is_truncated(&command)
                 && !command.trim().is_empty()
                 && admitted_commands.iter().any(|seen| seen == &command)

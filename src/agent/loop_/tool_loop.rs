@@ -713,7 +713,7 @@ pub(crate) async fn run_tool_call_loop(
                     continue;
                 }
             }
-            history.push(ChatMessage::assistant(response_text.clone()));
+            history.push(ChatMessage::assistant(final_text.clone()));
             return Ok(final_text);
         }
 
@@ -964,12 +964,15 @@ pub(crate) async fn run_tool_call_loop(
 
     let cap = tool_iteration_cap_reply(&last_visible, max_iterations);
     let user_task = crate::agent::evidence_window::user_task_text(history);
-    if let Some(gap) =
+    let session_reply = if let Some(gap) =
         crate::agent::evidence_window::obligation_gap(&user_task, &evidence_cards, &read_roots)
     {
-        return Ok(format!("{cap}\n\n{gap}"));
-    }
-    Ok(cap)
+        format!("{cap}\n\n{gap}")
+    } else {
+        cap
+    };
+    history.push(ChatMessage::assistant(session_reply.clone()));
+    Ok(session_reply)
 }
 
 const TOOL_ITERATION_CAP_MARK: &str = "tool iterations. This reply is incomplete.";
@@ -1764,6 +1767,31 @@ mod loop_e2e_tests {
             .expect("cap returns text");
         assert!(reply.contains("Gathered the citation."));
         assert!(reply.contains("Stopped after 1 tool iterations"));
+        let last = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("cap assistant in history");
+        assert_eq!(last.content, reply);
+    }
+
+    #[tokio::test]
+    async fn no_tool_final_reply_history_equals_returned_body() {
+        let provider = Script::new(vec![ChatResponse {
+            text: Some("The citation is alpha.".into()),
+            tool_calls: vec![],
+        }]);
+        let mut history = vec![ChatMessage::user("What is the citation?")];
+        let reply = drive(&provider, &mut history, &[], 4, None)
+            .await
+            .expect("answer");
+        assert_eq!(reply, "The citation is alpha.");
+        let last = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .expect("assistant in history");
+        assert_eq!(last.content, reply);
     }
 
     #[tokio::test]

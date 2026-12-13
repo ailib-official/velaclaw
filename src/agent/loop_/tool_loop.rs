@@ -756,7 +756,8 @@ pub(crate) async fn run_tool_call_loop(
         let mut skip_outputs: Vec<Option<String>> = vec![None; tool_calls.len()];
         let mut runnable: Vec<ParsedToolCall> = Vec::new();
         let mut runnable_idx: Vec<usize> = Vec::new();
-        let mut admitted_batch: Vec<String> = Vec::new();
+        let mut admitted_shell_commands: Vec<String> = Vec::new();
+        let mut admitted_path_tools: Vec<(String, Vec<String>)> = Vec::new();
         for (i, call) in tool_calls.iter().enumerate() {
             if block_retrieve
                 && crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name)
@@ -768,11 +769,19 @@ pub(crate) async fn run_tool_call_loop(
             let is_shell = call.name.eq_ignore_ascii_case("shell");
             let args_text = call.arguments.to_string();
             let command = crate::agent::evidence_window::command_text(&args_text);
-            if is_shell
-                && !crate::agent::evidence_window::command_is_truncated(&command)
-                && !command.trim().is_empty()
-                && admitted_batch.iter().any(|seen| seen == &command)
-            {
+            let targets = crate::agent::evidence_window::targets_in(&command);
+            let duplicate_in_batch = if is_shell {
+                !crate::agent::evidence_window::command_is_truncated(&command)
+                    && !command.trim().is_empty()
+                    && admitted_shell_commands.iter().any(|seen| seen == &command)
+            } else {
+                !crate::agent::evidence_window::command_is_truncated(&command)
+                    && !targets.is_empty()
+                    && admitted_path_tools
+                        .iter()
+                        .any(|(name, seen)| name == &call.name && seen == &targets)
+            };
+            if duplicate_in_batch {
                 skip_outputs[i] = Some("already covered by an earlier call in this batch".into());
                 continue;
             }
@@ -803,7 +812,11 @@ pub(crate) async fn run_tool_call_loop(
                 && !command.trim().is_empty()
                 && !crate::agent::evidence_window::command_is_truncated(&command)
             {
-                admitted_batch.push(command);
+                admitted_shell_commands.push(command);
+            } else if !targets.is_empty()
+                && !crate::agent::evidence_window::command_is_truncated(&command)
+            {
+                admitted_path_tools.push((call.name.clone(), targets));
             }
             if crate::agent::graph_scheduler::is_retrieve_substitute_tool(&call.name) {
                 if let Some(ctx) = soft_fail.as_ref() {

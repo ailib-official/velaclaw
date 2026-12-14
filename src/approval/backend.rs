@@ -88,6 +88,9 @@ impl<'a> ManagerApprovalBackend<'a> {
             return decision_proceeds(decision);
         }
         if self.channel != "cli" {
+            if self.hub.is_none() && self.manager.is_full_autonomy() {
+                return true;
+            }
             tracing::warn!(
                 channel = self.channel,
                 command = %command,

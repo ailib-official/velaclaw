@@ -201,6 +201,10 @@ impl ApprovalManager {
         bases.iter().any(|b| denied.contains(b))
     }
 
+    pub fn is_full_autonomy(&self) -> bool {
+        self.autonomy_level == AutonomyLevel::Full
+    }
+
     /// Check whether a tool call requires interactive approval.
     ///
     /// Returns `true` if the call needs a prompt, `false` if it can proceed.
@@ -856,6 +860,33 @@ mod tests {
                 panic!("expected denial without human approval, got proceed")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn web_full_autonomy_shell_policy_without_hub_proceeds() {
+        use super::gate::ApprovalGate;
+        use crate::agent::dispatcher::ParsedToolCall;
+        use crate::config::AutonomyConfig;
+        use crate::security::{AutonomyLevel, PolicyHandle, SecurityPolicy};
+
+        let autonomy = AutonomyConfig {
+            level: AutonomyLevel::Full,
+            ..AutonomyConfig::default()
+        };
+        let mgr = ApprovalManager::from_config(&autonomy);
+        let mut policy = SecurityPolicy::default();
+        policy.autonomy = AutonomyLevel::Full;
+        policy.allowed_commands = vec!["curl".into()];
+        let security = PolicyHandle::new(policy);
+        let gate = ApprovalGate::new(&mgr, "web", Some(security));
+
+        let call = ParsedToolCall {
+            name: "shell".into(),
+            arguments: serde_json::json!({"command": "curl https://example.com"}),
+            tool_call_id: None,
+        };
+        let decision = gate.decide_async(&call).await;
+        assert!(matches!(decision, GateDecision::Proceed { .. }));
     }
 
     #[tokio::test]

@@ -1177,9 +1177,7 @@ mod tests {
             _model: &str,
             _temperature: f64,
         ) -> Result<crate::providers::ChatResponse> {
-            self.transcripts
-                .lock()
-                .push(request.messages.iter().cloned().collect::<Vec<_>>());
+            self.transcripts.lock().push(request.messages.to_vec());
             let mut guard = self.responses.lock();
             if guard.is_empty() {
                 return Ok(crate::providers::ChatResponse {
@@ -1402,18 +1400,20 @@ mod tests {
         }
 
         static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
-        let proto_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ai-protocol");
-        let _e1 = env_set("AI_PROTOCOL_DIR", Some(proto_dir.to_str().expect("utf8")));
-        let _e2 = env_set("MOCK_HTTP_URL", Some(&format!("http://{addr}/v1")));
-        let _e3 = env_set("OPENAI_API_KEY", Some("sk-test-mock"));
-        let _e4 = env_set("AI_PROTOCOL_PATH", None);
-
-        let provider =
+        let provider = {
+            let _env_guard = ENV_LOCK.lock().expect("env lock");
+            let proto_dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ai-protocol");
+            let _e1 = env_set("AI_PROTOCOL_DIR", Some(proto_dir.to_str().expect("utf8")));
+            let mock_base = format!("http://{addr}/v1");
+            let _e2 = env_set("MOCK_HTTP_URL", Some(&mock_base));
+            let _e3 = env_set("OPENAI_API_KEY", Some("sk-test-mock"));
+            let _e4 = env_set("AI_PROTOCOL_PATH", None);
             crate::providers::protocol_adapter::ProtocolBackedProvider::from_logical_model(
                 "openai", "gpt-4o",
             )
-            .expect("protocol provider");
+            .expect("protocol provider")
+        };
         let memory_cfg = crate::config::MemoryConfig {
             backend: "none".into(),
             ..crate::config::MemoryConfig::default()

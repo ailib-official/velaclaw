@@ -7,6 +7,8 @@ pub mod dispatcher;
 pub mod execution_context;
 pub mod history_roundtrip;
 pub mod loop_parse;
+#[cfg(feature = "ai-protocol")]
+pub mod protocol_bridge;
 pub mod provider;
 pub mod telemetry;
 pub mod tool_format;
@@ -33,6 +35,8 @@ pub use loop_parse::{
     build_tool_instructions, is_tool_loop_cancelled, parse_tool_calls, tools_to_openai_format,
     trim_history, ToolLoopCancelled, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_TOOL_ITERATIONS,
 };
+#[cfg(feature = "ai-protocol")]
+pub use protocol_bridge::chat_messages_to_ai_lib;
 pub use provider::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, NativeToolCapable, ToolCall,
     ToolResultMessage,

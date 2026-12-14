@@ -68,6 +68,15 @@ fn scrub_token_literals(input: &str) -> String {
     PAT.replace_all(input, "[REDACTED_TOKEN]").into_owned()
 }
 
+fn argv_array_to_command(value: &serde_json::Value) -> Option<String> {
+    let arr = value.as_array()?;
+    let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join(" "))
+}
+
 /// Map common DSML / model parameter aliases to tool schema keys.
 pub fn normalize_tool_arguments(tool_name: &str, mut args: serde_json::Value) -> serde_json::Value {
     let Some(obj) = args.as_object_mut() else {
@@ -81,7 +90,31 @@ pub fn normalize_tool_arguments(tool_name: &str, mut args: serde_json::Value) ->
         }
         "shell" if !obj.contains_key("command") => {
             if let Some(cmd) = obj.remove("cmd") {
-                obj.insert("command".to_string(), cmd);
+                if let Some(command) = argv_array_to_command(&cmd) {
+                    obj.insert("command".to_string(), serde_json::Value::String(command));
+                } else {
+                    obj.insert("command".to_string(), cmd);
+                }
+            } else if let Some(argv) = obj.remove("argv") {
+                if let Some(command) = argv_array_to_command(&argv) {
+                    obj.insert("command".to_string(), serde_json::Value::String(command));
+                }
+            } else if let Some(args) = obj.remove("args") {
+                if let Some(command) = argv_array_to_command(&args) {
+                    obj.insert("command".to_string(), serde_json::Value::String(command));
+                } else if let Some(inner) = args.as_object() {
+                    let cmd = inner
+                        .get("command")
+                        .or_else(|| inner.get("cmd"))
+                        .or_else(|| inner.get("argv"));
+                    if let Some(cmd) = cmd {
+                        if let Some(command) = argv_array_to_command(cmd) {
+                            obj.insert("command".to_string(), serde_json::Value::String(command));
+                        } else {
+                            obj.insert("command".to_string(), cmd.clone());
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -115,5 +148,19 @@ mod tests {
         let out = normalize_tool_arguments("file_read", args);
         assert_eq!(out["path"], "/tmp/x");
         assert!(out.get("file_path").is_none());
+    }
+
+    #[test]
+    fn normalize_shell_argv_array() {
+        let args = serde_json::json!({"argv": ["uname", "-n"]});
+        let out = normalize_tool_arguments("shell", args);
+        assert_eq!(out["command"], "uname -n");
+    }
+
+    #[test]
+    fn normalize_shell_args_nested_cmd_array() {
+        let args = serde_json::json!({"args": {"cmd": ["uname", "-n"]}});
+        let out = normalize_tool_arguments("shell", args);
+        assert_eq!(out["command"], "uname -n");
     }
 }

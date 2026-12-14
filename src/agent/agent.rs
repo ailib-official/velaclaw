@@ -851,11 +851,17 @@ impl Agent {
         let provider_name = crate::protocol_registry::provider_id_from_logical(&effective_model);
         let text_tool_result_history = !self.tool_dispatcher.should_send_tool_specs();
 
+        let approval_hub = self.gateway_approval.as_ref().and_then(|(mgr, hub)| {
+            // Full autonomy + auto_approve: do not block REST/Web turns on ApprovalHub
+            // when no browser modal is connected (CLI path never wires a hub).
+            if mgr.is_full_autonomy() {
+                None
+            } else {
+                Some(Arc::clone(hub))
+            }
+        });
         let gate_extras = crate::agent::tool_batch::ToolBatchGateExtras {
-            approval_hub: self
-                .gateway_approval
-                .as_ref()
-                .map(|(_, hub)| Arc::clone(hub)),
+            approval_hub,
             human_input_hub: self.human_input_hub.clone(),
             host_phase: self.host_phase,
             macro_stages: self.config.macro_stages.clone(),
@@ -1134,6 +1140,358 @@ mod tests {
             &crate::config::AutonomyConfig::default(),
             &std::path::PathBuf::from("/tmp"),
         ))
+    }
+
+    fn full_autonomy_security() -> PolicyHandle {
+        let autonomy = crate::config::AutonomyConfig {
+            level: crate::security::AutonomyLevel::Full,
+            auto_approve: vec!["shell".into()],
+            ..crate::config::AutonomyConfig::default()
+        };
+        PolicyHandle::new(SecurityPolicy::from_config(
+            &autonomy,
+            &std::path::PathBuf::from("/tmp"),
+        ))
+    }
+
+    struct RecordingMockProvider {
+        responses: Mutex<Vec<crate::providers::ChatResponse>>,
+        transcripts: Arc<Mutex<Vec<Vec<crate::providers::ChatMessage>>>>,
+    }
+
+    #[async_trait]
+    impl Provider for RecordingMockProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: f64,
+        ) -> Result<String> {
+            Ok("ok".into())
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: f64,
+        ) -> Result<crate::providers::ChatResponse> {
+            self.transcripts
+                .lock()
+                .push(request.messages.iter().cloned().collect::<Vec<_>>());
+            let mut guard = self.responses.lock();
+            if guard.is_empty() {
+                return Ok(crate::providers::ChatResponse {
+                    text: Some(String::new()),
+                    tool_calls: vec![],
+                });
+            }
+            Ok(guard.remove(0))
+        }
+    }
+
+    struct MockShellTool;
+
+    #[async_trait]
+    impl Tool for MockShellTool {
+        fn name(&self) -> &str {
+            "shell"
+        }
+
+        fn description(&self) -> &str {
+            "shell"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            })
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ToolExecutionContext,
+        ) -> Result<crate::tools::ToolResult> {
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "alex-S8\n".into(),
+                error: None,
+            })
+        }
+    }
+
+    async fn gateway_style_mock_shell_turn(
+        envelope_assemble: bool,
+    ) -> (String, Vec<Vec<ChatMessage>>) {
+        let transcripts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(RecordingMockProvider {
+            responses: Mutex::new(vec![
+                crate::providers::ChatResponse {
+                    text: Some(String::new()),
+                    tool_calls: vec![crate::providers::ToolCall {
+                        id: "call_uname".into(),
+                        name: "shell".into(),
+                        arguments: r#"{"argv":["uname","-n"]}"#.into(),
+                    }],
+                },
+                crate::providers::ChatResponse {
+                    text: Some("主机名是 alex-S8。".into()),
+                    tool_calls: vec![],
+                },
+            ]),
+            transcripts: Arc::clone(&transcripts),
+        });
+
+        let memory_cfg = crate::config::MemoryConfig {
+            backend: "none".into(),
+            ..crate::config::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            crate::memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory"),
+        );
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent_config = crate::config::AgentConfig::default();
+        agent_config.envelope_assemble = envelope_assemble;
+
+        let mut agent = Agent::builder()
+            .provider(provider)
+            .tools(vec![Box::new(MockShellTool)])
+            .memory(mem)
+            .observer(observer)
+            .tool_dispatcher(Box::new(NativeToolDispatcher::default()))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .security(full_autonomy_security())
+            .config(agent_config)
+            .build()
+            .expect("agent");
+
+        let mut trial_config = crate::config::Config::default();
+        trial_config.autonomy.level = crate::security::AutonomyLevel::Full;
+        trial_config.autonomy.auto_approve = vec!["shell".into()];
+        let hub = Arc::new(crate::approval::ApprovalHub::new());
+        agent
+            .enable_gateway_approval(hub, &trial_config)
+            .expect("gateway approval");
+
+        let response = agent
+            .turn("必须用 shell 工具执行 uname -n，根据命令输出用一句话说主机名。")
+            .await
+            .expect("turn");
+        let hops = transcripts.lock().clone();
+        (response, hops)
+    }
+
+    #[tokio::test]
+    async fn web_style_turn_native_shell_argv_returns_hostname() {
+        let (response, hops) = gateway_style_mock_shell_turn(false).await;
+        assert!(response.contains("alex-S8"), "response was: {response}");
+        assert!(hops.len() >= 2, "expected >=2 LLM hops, saw {}", hops.len());
+        assert!(
+            hops[1]
+                .iter()
+                .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_uname")),
+            "second hop must include native tool result message"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "ai-protocol")]
+    async fn web_style_turn_envelope_assemble_native_shell_returns_hostname() {
+        let (response, hops) = gateway_style_mock_shell_turn(true).await;
+        assert!(response.contains("alex-S8"), "response was: {response}");
+        assert!(hops.len() >= 2, "expected >=2 LLM hops, saw {}", hops.len());
+        assert!(
+            hops[1]
+                .iter()
+                .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_uname")),
+            "envelope path: second hop must include native tool result message"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "ai-protocol")]
+    async fn protocol_backed_mock_http_turn_second_hop_sends_openai_tool_wire() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct MockChatState {
+            bodies: Arc<Mutex<Vec<Value>>>,
+            idx: Arc<AtomicUsize>,
+        }
+
+        async fn mock_chat_completions(
+            State(state): State<MockChatState>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            state.bodies.lock().expect("lock").push(body);
+            let i = state.idx.fetch_add(1, Ordering::SeqCst);
+            let responses = [
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_uname",
+                                "type": "function",
+                                "function": {
+                                    "name": "shell",
+                                    "arguments": r#"{"argv":["uname","-n"]}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }),
+                serde_json::json!({
+                    "choices": [{
+                        "message": {"content": "主机名是 alex-S8。"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+                }),
+            ];
+            let idx = i.min(responses.len() - 1);
+            Json(responses[idx].clone())
+        }
+
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let mock_state = MockChatState {
+            bodies: Arc::clone(&bodies),
+            idx: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_chat_completions))
+            .with_state(mock_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        struct EnvRestore {
+            key: &'static str,
+            old: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.old.as_ref() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        fn env_set(key: &'static str, value: Option<&str>) -> EnvRestore {
+            let old = std::env::var(key).ok();
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            EnvRestore { key, old }
+        }
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let proto_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ai-protocol");
+        let _e1 = env_set("AI_PROTOCOL_DIR", Some(proto_dir.to_str().expect("utf8")));
+        let _e2 = env_set("MOCK_HTTP_URL", Some(&format!("http://{addr}/v1")));
+        let _e3 = env_set("OPENAI_API_KEY", Some("sk-test-mock"));
+        let _e4 = env_set("AI_PROTOCOL_PATH", None);
+
+        let provider =
+            crate::providers::protocol_adapter::ProtocolBackedProvider::from_logical_model(
+                "openai", "gpt-4o",
+            )
+            .expect("protocol provider");
+        let memory_cfg = crate::config::MemoryConfig {
+            backend: "none".into(),
+            ..crate::config::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            crate::memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory"),
+        );
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent_config = crate::config::AgentConfig::default();
+        agent_config.envelope_assemble = true;
+
+        let mut agent = Agent::builder()
+            .provider(Box::new(provider))
+            .tools(vec![Box::new(MockShellTool)])
+            .memory(mem)
+            .observer(observer)
+            .tool_dispatcher(Box::new(NativeToolDispatcher::default()))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .security(full_autonomy_security())
+            .config(agent_config)
+            .model_name("openai/gpt-4o".into())
+            .build()
+            .expect("agent");
+
+        let mut trial_config = crate::config::Config::default();
+        trial_config.autonomy.level = crate::security::AutonomyLevel::Full;
+        trial_config.autonomy.auto_approve = vec!["shell".into()];
+        let hub = Arc::new(crate::approval::ApprovalHub::new());
+        agent
+            .enable_gateway_approval(hub, &trial_config)
+            .expect("gateway approval");
+
+        let response = agent
+            .turn("必须用 shell 工具执行 uname -n，根据命令输出用一句话说主机名。")
+            .await
+            .expect("turn");
+        server.abort();
+
+        assert!(response.contains("alex-S8"), "response was: {response}");
+        let captured = bodies.lock().expect("lock").clone();
+        assert!(
+            captured.len() >= 2,
+            "expected >=2 HTTP hops, saw {}",
+            captured.len()
+        );
+        let wire = &captured[1]["messages"];
+        assert!(
+            wire.as_array().is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m.get("role").and_then(|r| r.as_str()) == Some("tool")
+                        && m.get("tool_call_id").and_then(|r| r.as_str()) == Some("call_uname")
+                })
+            }),
+            "protocol second hop must include OpenAI role=tool wire; body={wire}"
+        );
+        let has_assistant_tool_calls = wire.as_array().is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                    && (m
+                        .get("tool_calls")
+                        .or_else(|| m.get("assistant_tool_calls"))
+                        .and_then(|t| t.as_array())
+                        .is_some_and(|a| !a.is_empty()))
+            })
+        });
+        let has_native_assistant_tool_json = wire.as_array().is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
+                    && m.get("content")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|s| s.contains("tool_calls"))
+            })
+        });
+        assert!(
+            has_assistant_tool_calls || has_native_assistant_tool_json,
+            "protocol second hop must carry assistant tool-call context on wire; body={wire}"
+        );
     }
 
     #[tokio::test]

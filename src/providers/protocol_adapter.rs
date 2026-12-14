@@ -75,20 +75,7 @@ impl ProtocolBackedProvider {
     }
 
     fn convert_messages(messages: &[ChatMessage]) -> Vec<ai_lib_rust::Message> {
-        messages
-            .iter()
-            .map(|m| match m.role.as_str() {
-                "system" => ai_lib_rust::Message::system(&m.content),
-                "assistant" => ai_lib_rust::Message::assistant(&m.content),
-                "tool" => {
-                    // Adapter Message has no assistant tool_calls field. Emitting
-                    // role=tool after a text-only assistant causes DeepSeek HTTP 400.
-                    let id = m.tool_call_id.as_deref().unwrap_or("unknown");
-                    ai_lib_rust::Message::user(format!("[Tool result {id}] {}", m.content))
-                }
-                _ => ai_lib_rust::Message::user(&m.content),
-            })
-            .collect()
+        velaclaw_agent_runtime::chat_messages_to_ai_lib(messages)
     }
 
     fn stream_event_to_chunk(event: ai_lib_rust::StreamingEvent) -> Option<StreamChunk> {
@@ -334,8 +321,34 @@ mod tests {
         let messages = vec![ChatMessage::tool_with_call_id("call_1", "result json")];
         let converted = ProtocolBackedProvider::convert_messages(&messages);
         assert_eq!(converted.len(), 1);
-        assert_eq!(converted[0].role, ai_lib_rust::MessageRole::User);
-        assert!(format!("{:?}", converted[0].content).contains("call_1"));
+        assert_eq!(converted[0].role, ai_lib_rust::MessageRole::Tool);
+        assert_eq!(converted[0].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn convert_messages_native_assistant_tool_roundtrip_for_provider() {
+        use velaclaw_agent_runtime::loop_parse::build_native_assistant_history;
+        use velaclaw_agent_runtime::provider::ToolCall;
+
+        let native_calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "shell".into(),
+            arguments: r#"{"argv":["uname","-n"]}"#.into(),
+        }];
+        let assistant = build_native_assistant_history("", &native_calls);
+        let messages = vec![
+            ChatMessage::user("run uname"),
+            ChatMessage::assistant(assistant),
+            ChatMessage::tool_with_call_id("call_1", "alex-S8"),
+        ];
+        let converted = ProtocolBackedProvider::convert_messages(&messages);
+        let ai_msgs = velaclaw_agent_runtime::chat_messages_to_ai_lib(&messages);
+        assert_eq!(converted.len(), ai_msgs.len());
+        assert!(ai_msgs[1]
+            .assistant_tool_calls
+            .as_ref()
+            .is_some_and(|t| !t.is_empty()));
+        assert_eq!(ai_msgs[2].role, ai_lib_rust::MessageRole::Tool);
     }
 
     #[test]
@@ -349,13 +362,13 @@ mod tests {
         let converted = ProtocolBackedProvider::convert_messages(&messages);
 
         assert_eq!(converted.len(), 4);
-        assert_eq!(converted[2].role, ai_lib_rust::MessageRole::User);
-        assert!(format!("{:?}", converted[2].content).contains("call_1"));
+        assert_eq!(converted[2].role, ai_lib_rust::MessageRole::Tool);
+        assert_eq!(converted[2].tool_call_id.as_deref(), Some("call_1"));
 
         let serialized = serde_json::to_value(&converted).expect("serialize messages");
         assert_eq!(serialized[0]["role"], "user");
         assert_eq!(serialized[1]["role"], "assistant");
-        assert_eq!(serialized[2]["role"], "user");
+        assert_eq!(serialized[2]["role"], "tool");
         assert_eq!(serialized[3]["role"], "assistant");
     }
 

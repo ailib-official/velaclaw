@@ -21,6 +21,10 @@
 //! - **Canonical:** [`assemble::assemble_runtime`] (Config → security/memory/tools/
 //!   provider/dispatcher). Web `Agent::from_config`, CLI `loop_::run` /
 //!   `process_message`, and Channel `start_channels` call this entry.
+//! - **Single turn entry (GOV-007):** `velaclaw agent -m` (`agent::run`) and gateway
+//!   `run_agent_chat` both call [`agent::Agent::turn`] → `invoke_tool_loop_once` →
+//!   `loop_::run_tool_call_loop`. Channel/cron interactive paths that still use
+//!   `loop_::process_message` share the same tool-loop body but not this turn wrapper.
 //! - **Adapters only:** peripherals merge, stdin vs ApprovalHub, channel listeners,
 //!   CLI fold/render.
 #[allow(clippy::module_inception)]

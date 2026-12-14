@@ -90,7 +90,7 @@ dependencies = [
 [[package]]
 name = "ai-lib-contact"
 version = "1.3.0"
-source = "git+https://github.com/ailib-official/ai-lib-rust?rev=3bfda863f1cdc7d030bf33c5623e72df272fed7c#3bfda863f1cdc7d030bf33c5623e72df272fed7c"
+source = "git+https://github.com/ailib-official/ai-lib-rust?rev=d6e64b9fb5837518a940c21b66a682cc31a01279#d6e64b9fb5837518a940c21b66a682cc31a01279"
 dependencies = [
  "ai-lib-core",
  "async-trait",
@@ -108,7 +108,7 @@ dependencies = [
 [[package]]
 name = "ai-lib-core"
 version = "1.3.0"
-source = "git+https://github.com/ailib-official/ai-lib-rust?rev=3bfda863f1cdc7d030bf33c5623e72df272fed7c#3bfda863f1cdc7d030bf33c5623e72df272fed7c"
+source = "git+https://github.com/ailib-official/ai-lib-rust?rev=d6e64b9fb5837518a940c21b66a682cc31a01279#d6e64b9fb5837518a940c21b66a682cc31a01279"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -141,7 +141,7 @@ dependencies = [
 [[package]]
 name = "ai-lib-rust"
 version = "1.3.0"
-source = "git+https://github.com/ailib-official/ai-lib-rust?rev=3bfda863f1cdc7d030bf33c5623e72df272fed7c#3bfda863f1cdc7d030bf33c5623e72df272fed7c"
+source = "git+https://github.com/ailib-official/ai-lib-rust?rev=d6e64b9fb5837518a940c21b66a682cc31a01279#d6e64b9fb5837518a940c21b66a682cc31a01279"
 dependencies = [
  "ai-lib-contact",
  "ai-lib-core",

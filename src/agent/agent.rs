@@ -1402,8 +1402,7 @@ mod tests {
         static ENV_LOCK: Mutex<()> = Mutex::new(());
         let provider = {
             let _env_guard = ENV_LOCK.lock().expect("env lock");
-            let proto_dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ai-protocol");
+            let proto_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ai-protocol");
             let _e1 = env_set("AI_PROTOCOL_DIR", Some(proto_dir.to_str().expect("utf8")));
             let mock_base = format!("http://{addr}/v1");
             let _e2 = env_set("MOCK_HTTP_URL", Some(&mock_base));

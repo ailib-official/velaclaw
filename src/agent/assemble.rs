@@ -40,8 +40,7 @@ pub fn assemble_runtime(config: &Config, options: BootstrapOptions) -> Result<As
             crate::execution::bootstrap_routed_provider(config, &provider_runtime_options)?;
         let model_name = exec_handle.logical_model_id().to_string();
         let tool_calling_policy = exec_handle.tool_calling_policy();
-        let text_tool_result_history =
-            tool_calling_policy.native_strategy == ai_lib_rust::NativeStrategy::Hybrid;
+        let hybrid = tool_calling_policy.native_strategy == ai_lib_rust::NativeStrategy::Hybrid;
         let workspace_policy =
             crate::config::discover_and_load(config).context("load workspace agent-policy.yaml")?;
         let workspace_dispatcher = workspace_policy.as_ref().and_then(|p| p.tool_dispatcher());
@@ -52,6 +51,7 @@ pub fn assemble_runtime(config: &Config, options: BootstrapOptions) -> Result<As
             tool_calling_policy,
         );
         let tool_dispatcher = effective.build_dispatcher(provider.as_ref());
+        let text_tool_result_history = hybrid || !tool_dispatcher.should_send_tool_specs();
         Ok(AssembledRuntime {
             boot,
             provider,

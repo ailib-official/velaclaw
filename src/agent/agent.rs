@@ -25,6 +25,7 @@ pub struct Agent {
     observer: Arc<dyn Observer>,
     prompt_builder: SystemPromptBuilder,
     tool_dispatcher: Box<dyn ToolDispatcher>,
+    text_tool_result_history: bool,
     memory_loader: Box<dyn MemoryLoader>,
     config: crate::config::AgentConfig,
     model_name: String,
@@ -286,6 +287,10 @@ impl AgentBuilder {
             .tools
             .ok_or_else(|| anyhow::anyhow!("tools are required"))?;
         let tool_specs = tools.iter().map(|tool| tool.spec()).collect();
+        let tool_dispatcher = self
+            .tool_dispatcher
+            .ok_or_else(|| anyhow::anyhow!("tool_dispatcher is required"))?;
+        let text_tool_result_history = !tool_dispatcher.should_send_tool_specs();
 
         Ok(Agent {
             #[cfg(feature = "ai-protocol")]
@@ -304,9 +309,8 @@ impl AgentBuilder {
             prompt_builder: self
                 .prompt_builder
                 .unwrap_or_else(SystemPromptBuilder::with_defaults),
-            tool_dispatcher: self
-                .tool_dispatcher
-                .ok_or_else(|| anyhow::anyhow!("tool_dispatcher is required"))?,
+            tool_dispatcher,
+            text_tool_result_history,
             memory_loader: self
                 .memory_loader
                 .unwrap_or_else(|| Box::new(DefaultMemoryLoader::default())),
@@ -456,6 +460,7 @@ impl Agent {
         let provider = assembled.provider;
         let model_name = assembled.model_name;
         let tool_dispatcher = assembled.tool_dispatcher;
+        let text_tool_result_history = assembled.text_tool_result_history;
 
         let available_hints: Vec<String> =
             config.model_routes.iter().map(|r| r.hint.clone()).collect();
@@ -517,7 +522,9 @@ impl Agent {
             crate::orchestration::HostDecideHost::from_config(config),
         ));
 
-        builder.build()
+        let mut agent = builder.build()?;
+        agent.text_tool_result_history = text_tool_result_history;
+        Ok(agent)
     }
 
     /// BYOK execution handle when the agent was built from config (VL-EVO-001).
@@ -849,7 +856,6 @@ impl Agent {
         // ApprovalHub / HumanInputHub stay as backend adapters via gate_extras.
         let mut loop_history = self.tool_dispatcher.to_provider_messages(&self.history);
         let provider_name = crate::protocol_registry::provider_id_from_logical(&effective_model);
-        let text_tool_result_history = !self.tool_dispatcher.should_send_tool_specs();
 
         let approval_hub = self.gateway_approval.as_ref().and_then(|(mgr, hub)| {
             // Full autonomy + auto_approve: do not block REST/Web turns on ApprovalHub
@@ -940,7 +946,7 @@ impl Agent {
             Some(self.tool_dispatcher.as_ref()),
             Some(&self.security),
             None,
-            text_tool_result_history,
+            self.text_tool_result_history,
             render_opts,
             None,
             Some(soft_fail),
@@ -1459,6 +1465,9 @@ mod tests {
             "expected >=2 HTTP hops, saw {}",
             captured.len()
         );
+        assert!(captured[0]["tools"]
+            .as_array()
+            .is_some_and(|tools| { tools.iter().any(|tool| tool["function"]["name"] == "shell") }));
         let wire = &captured[1]["messages"];
         assert!(
             wire.as_array().is_some_and(|msgs| {
@@ -1469,27 +1478,17 @@ mod tests {
             }),
             "protocol second hop must include OpenAI role=tool wire; body={wire}"
         );
-        let has_assistant_tool_calls = wire.as_array().is_some_and(|msgs| {
+        let has_paired_assistant_call = wire.as_array().is_some_and(|msgs| {
             msgs.iter().any(|m| {
-                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
-                    && (m
-                        .get("tool_calls")
-                        .or_else(|| m.get("assistant_tool_calls"))
-                        .and_then(|t| t.as_array())
-                        .is_some_and(|a| !a.is_empty()))
-            })
-        });
-        let has_native_assistant_tool_json = wire.as_array().is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("role").and_then(|r| r.as_str()) == Some("assistant")
-                    && m.get("content")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|s| s.contains("tool_calls"))
+                m["role"] == "assistant"
+                    && m["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().any(|call| call["id"] == "call_uname"))
             })
         });
         assert!(
-            has_assistant_tool_calls || has_native_assistant_tool_json,
-            "protocol second hop must carry assistant tool-call context on wire; body={wire}"
+            has_paired_assistant_call,
+            "protocol second hop must send the native assistant call with its matching ID; body={wire}"
         );
     }
 

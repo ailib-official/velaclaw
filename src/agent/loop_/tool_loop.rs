@@ -181,22 +181,17 @@ pub(crate) async fn run_tool_call_loop(
             .map(|extras| extras.macro_stages.as_slice())
             .unwrap_or(&[]),
     );
-    let mut last_visible = String::new();
     // VL-RAO-009: one sample after PolicyDeny, with tools withheld.
     let mut deny_writeup = false;
     // VL-RAO-010: cards are loop-owned. A failed citation gets one card-only sample.
     let mut evidence_cards: Vec<crate::agent::evidence_window::EvidenceCard> = Vec::new();
     let mut evidence_writeup = false;
     let mut evidence_note: Option<String> = None;
-    let mut read_roots = crate::agent::evidence_window::initial_read_roots(
-        &crate::agent::evidence_window::user_task_text(history),
-    );
+    let user_task = crate::agent::evidence_window::user_task_text(history);
+    let mut read_roots = crate::agent::evidence_window::initial_read_roots(&user_task);
     let turn_id = uuid::Uuid::new_v4().simple().to_string();
     let turn_id = &turn_id[..8];
-    let write_policy = crate::agent::evidence_window::parse_write_policy(
-        &crate::agent::evidence_window::user_task_text(history),
-        turn_id,
-    );
+    let write_policy = crate::agent::evidence_window::parse_write_policy(&user_task, turn_id);
     let mut obligation_retried = false;
     let mut obligation_extra = false;
     // VL-RAO-013: peer format continue and stage reject continue share one extra slot.
@@ -243,7 +238,6 @@ pub(crate) async fn run_tool_call_loop(
             .into());
         }
 
-        let user_task = crate::agent::evidence_window::user_task_text(history);
         let writeup_view = if evidence_writeup {
             let answered_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             let pack = crate::agent::evidence_window::writeup_pack(
@@ -257,7 +251,7 @@ pub(crate) async fn run_tool_call_loop(
                 .filter(|message| message.role == "system")
                 .cloned()
                 .collect();
-            view.push(ChatMessage::user(user_task));
+            view.push(ChatMessage::user(user_task.clone()));
             view.push(ChatMessage::user(pack));
             Some(view)
         } else {
@@ -282,6 +276,13 @@ pub(crate) async fn run_tool_call_loop(
         } else {
             Some(tool_specs.as_slice())
         };
+        tracing::debug!(
+            iteration,
+            native_specs = request_tools.map_or(0, <[_]>::len),
+            deny_writeup,
+            evidence_writeup,
+            "sampling agent turn"
+        );
 
         let chat_future = provider.chat(
             ChatRequest {
@@ -301,13 +302,8 @@ pub(crate) async fn run_tool_call_loop(
             chat_future.await
         };
 
-        let (
-            response_text,
-            mut parsed_text,
-            mut tool_calls,
-            mut assistant_history_content,
-            mut native_tool_calls,
-        ) = match chat_result {
+        let (response_text, parsed_text, mut tool_calls, mut native_tool_calls) = match chat_result
+        {
             Ok(resp) => {
                 observer.record_event(&ObserverEvent::LlmResponse {
                     provider: provider_name.to_string(),
@@ -352,49 +348,27 @@ pub(crate) async fn run_tool_call_loop(
                             }
                         }
                     }
-                    let calls: Vec<ParsedToolCall> = disp_calls
-                        .into_iter()
-                        .map(|c| ParsedToolCall {
-                            name: c.name,
-                            arguments: c.arguments,
-                        })
-                        .collect();
                     let native_unusable = native_tool_calls_unusable(&resp.tool_calls);
                     let mut native_calls = resp.tool_calls;
-                    if native_unusable && !calls.is_empty() {
-                        // Dispatcher already fell back to text/DSML; do not index admissions by bad native JSON.
-                        native_calls = vec![];
-                    }
-                    let assistant_history_content = if !native_calls.is_empty() {
-                        build_native_assistant_history(&response_text, &native_calls)
-                    } else if !calls.is_empty() {
-                        let synthetic: Vec<ToolCall> = calls
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| ToolCall {
-                                id: format!("text_tool_{i}"),
-                                name: c.name.clone(),
-                                arguments: c.arguments.to_string(),
-                            })
-                            .collect();
-                        build_assistant_history_with_tool_calls(
-                            if parsed_text.is_empty() {
-                                response_text.as_str()
-                            } else {
-                                parsed_text.as_str()
-                            },
-                            &synthetic,
-                        )
+                    let calls = if use_native_tools
+                        && !native_calls.is_empty()
+                        && !(native_unusable && !disp_calls.is_empty())
+                    {
+                        // Include rejected arguments in the same position as their native ID.
+                        // The admission gate emits a failed result without executing them.
+                        parse_structured_tool_calls(&native_calls)
                     } else {
-                        response_text.clone()
+                        // Text fallback must not keep native IDs from an unrelated carrier.
+                        native_calls.clear();
+                        disp_calls
+                            .into_iter()
+                            .map(|c| ParsedToolCall {
+                                name: c.name,
+                                arguments: c.arguments,
+                            })
+                            .collect()
                     };
-                    (
-                        response_text,
-                        parsed_text,
-                        calls,
-                        assistant_history_content,
-                        native_calls,
-                    )
+                    (response_text, parsed_text, calls, native_calls)
                 } else {
                     let response_text = resp.text_or_empty().to_string();
                     // First try native structured tool calls (OpenAI-format).
@@ -427,42 +401,7 @@ pub(crate) async fn run_tool_call_loop(
                         }
                     }
 
-                    // Preserve native tool call IDs in assistant history so role=tool
-                    // follow-up messages can reference the exact call id.
-                    let assistant_history_content = if native_calls.is_empty() {
-                        if calls.is_empty() {
-                            response_text.clone()
-                        } else {
-                            let synthetic: Vec<ToolCall> = calls
-                                .iter()
-                                .enumerate()
-                                .map(|(i, c)| ToolCall {
-                                    id: format!("text_tool_{i}"),
-                                    name: c.name.clone(),
-                                    arguments: c.arguments.to_string(),
-                                })
-                                .collect();
-                            let history_text = if parsed_text.is_empty() {
-                                response_text.as_str()
-                            } else {
-                                parsed_text.as_str()
-                            };
-                            if text_tool_result_history {
-                                build_assistant_history_with_tool_calls(history_text, &synthetic)
-                            } else {
-                                build_native_assistant_history(history_text, &synthetic)
-                            }
-                        }
-                    } else {
-                        build_native_assistant_history(&response_text, &native_calls)
-                    };
-                    (
-                        response_text,
-                        parsed_text,
-                        calls,
-                        assistant_history_content,
-                        native_calls,
-                    )
+                    (response_text, parsed_text, calls, native_calls)
                 }
             }
             Err(e) => {
@@ -519,26 +458,10 @@ pub(crate) async fn run_tool_call_loop(
                     })
                     .collect();
                 display_text = decoded.remaining;
-                parsed_text = display_text.clone();
-                let synthetic: Vec<ToolCall> = tool_calls
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| ToolCall {
-                        id: format!("unwrapped_tool_{i}"),
-                        name: c.name.clone(),
-                        arguments: c.arguments.to_string(),
-                    })
-                    .collect();
-                assistant_history_content = if text_tool_result_history {
-                    build_assistant_history_with_tool_calls(display_text.as_str(), &synthetic)
-                } else {
-                    build_native_assistant_history(display_text.as_str(), &synthetic)
-                };
-                native_tool_calls = synthetic;
+                native_tool_calls.clear();
             } else if unregistered_ir > 0 {
                 // Carrier stripped; turn continues without executing unknown tools.
                 display_text = decoded.remaining;
-                parsed_text = display_text.clone();
             }
         }
 
@@ -573,26 +496,8 @@ pub(crate) async fn run_tool_call_loop(
                             arguments: c.arguments,
                         })
                         .collect();
-                    let synthetic: Vec<ToolCall> = tool_calls
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| ToolCall {
-                            id: format!("repair_tool_{i}"),
-                            name: c.name.clone(),
-                            arguments: c.arguments.to_string(),
-                        })
-                        .collect();
-                    let history_text = if parsed_text.is_empty() {
-                        response_text.as_str()
-                    } else {
-                        parsed_text.as_str()
-                    };
-                    assistant_history_content = if text_tool_result_history {
-                        build_assistant_history_with_tool_calls(history_text, &synthetic)
-                    } else {
-                        build_native_assistant_history(history_text, &synthetic)
-                    };
-                    native_tool_calls = synthetic;
+                    native_tool_calls.clear();
+                    display_text.clear();
                 }
                 _ => {}
             }
@@ -685,27 +590,6 @@ pub(crate) async fn run_tool_call_loop(
             } else if unregistered_ir > 0 {
                 final_text = velaclaw_agent_runtime::append_unregistered_ir_notice(&final_text);
             }
-            // Progressive draft: sanitized text only (no tool JSON / 入入 wrappers).
-            if let Some(ref tx) = on_delta {
-                let mut chunk = String::new();
-                for word in final_text.split_inclusive(char::is_whitespace) {
-                    if cancellation_token
-                        .as_ref()
-                        .is_some_and(CancellationToken::is_cancelled)
-                    {
-                        return Err(ToolLoopCancelled.into());
-                    }
-                    chunk.push_str(word);
-                    if chunk.len() >= STREAM_CHUNK_MIN_CHARS
-                        && tx.send(std::mem::take(&mut chunk)).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                if !chunk.is_empty() {
-                    let _ = tx.send(chunk).await;
-                }
-            }
             if stage_cursor.is_active() {
                 if let Some(observation) = stage_cursor.note_assistant_claim(&final_text) {
                     history.push(ChatMessage::assistant(response_text.clone()));
@@ -713,13 +597,15 @@ pub(crate) async fn run_tool_call_loop(
                     correction_extra = true;
                     continue;
                 }
-                if let Some(suffix) = stage_cursor.pointer_suffix() {
+                if let Some(suffix) = stage_cursor
+                    .pointer_suffix()
+                    .filter(|_| !final_text.trim().is_empty())
+                {
                     final_text.push_str("\n\n");
                     final_text.push_str(&suffix);
                 }
             }
             if !deny_writeup && !evidence_writeup {
-                let user_task = crate::agent::evidence_window::user_task_text(history);
                 if let Some(gap) = crate::agent::evidence_window::obligation_gap(
                     &user_task,
                     &evidence_cards,
@@ -734,28 +620,68 @@ pub(crate) async fn run_tool_call_loop(
                         )));
                         continue;
                     }
-                    let reply = if final_text.trim().is_empty() {
-                        gap
-                    } else {
-                        format!("{final_text}\n\n{gap}")
-                    };
-                    history.push(ChatMessage::assistant(reply.clone()));
-                    return Ok(reply);
+                    return finish_turn(
+                        history,
+                        gap,
+                        on_delta.as_ref(),
+                        cancellation_token.as_ref(),
+                    )
+                    .await;
                 }
             }
-            if !deny_writeup && !evidence_writeup && !evidence_cards.is_empty() {
-                if let Some(issue) = crate::agent::evidence_window::citation_issue(
-                    &final_text,
-                    &crate::agent::evidence_window::user_task_text(history),
-                    &evidence_cards,
-                ) {
-                    evidence_writeup = true;
-                    evidence_note = Some(issue);
-                    continue;
+            if !deny_writeup && !evidence_cards.is_empty() {
+                if let Some(issue) = final_text
+                    .trim()
+                    .is_empty()
+                    .then(|| "No final answer was returned; write from the tool results.".into())
+                    .or_else(|| {
+                        crate::agent::evidence_window::citation_issue(
+                            &final_text,
+                            &user_task,
+                            &evidence_cards,
+                        )
+                    })
+                {
+                    if !evidence_writeup {
+                        evidence_writeup = true;
+                        evidence_note = Some(issue);
+                        continue;
+                    }
+                    return finish_turn(
+                        history,
+                        format!("The reply is incomplete: {issue}"),
+                        on_delta.as_ref(),
+                        cancellation_token.as_ref(),
+                    )
+                    .await;
                 }
             }
-            history.push(ChatMessage::assistant(final_text.clone()));
-            return Ok(final_text);
+            if final_text.trim().is_empty() && deny_writeup {
+                final_text = DENIED_WITHOUT_WRITEUP.into();
+            }
+            return finish_turn(
+                history,
+                final_text,
+                on_delta.as_ref(),
+                cancellation_token.as_ref(),
+            )
+            .await;
+        }
+
+        // A write-up is prose-only even if the provider emits a tool call.
+        if deny_writeup || evidence_writeup {
+            let notice = if deny_writeup {
+                DENIED_WITHOUT_WRITEUP
+            } else {
+                WRITEUP_SAMPLE_TOOL_CALL_NOTICE
+            };
+            return finish_turn(
+                history,
+                notice.into(),
+                on_delta.as_ref(),
+                cancellation_token.as_ref(),
+            )
+            .await;
         }
 
         if tool_calls.iter().any(|call| {
@@ -779,21 +705,12 @@ pub(crate) async fn run_tool_call_loop(
             print!("{prefixed}");
             let _ = std::io::stdout().flush();
         }
-        if !visible_text.trim().is_empty() {
-            last_visible = visible_text.clone();
-        }
-
-        // VL-RAO-009/010/014: a writeup sample may not run tools. A tool call here is dropped.
-        if deny_writeup || evidence_writeup {
-            return Ok(finish_writeup_sample_reply(&visible_text, &last_visible));
-        }
 
         // Execute tool calls and build results. `individual_results` tracks per-call output so
         // native-mode history can emit one role=tool message per tool call with the correct ID.
         //
         // When multiple tool calls are present and interactive CLI approval is not needed, run
         // tool executions concurrently for lower wall-clock latency.
-        let mut tool_results = String::new();
         let mut skip_outputs: Vec<Option<String>> = vec![None; tool_calls.len()];
         let mut runnable: Vec<ParsedToolCall> = Vec::new();
         let mut runnable_idx: Vec<usize> = Vec::new();
@@ -908,7 +825,6 @@ pub(crate) async fn run_tool_call_loop(
                     let workspace = security
                         .map(|policy| policy.workspace_dir())
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let user_task = crate::agent::evidence_window::user_task_text(history);
                     let command =
                         crate::agent::evidence_window::command_text(&call.arguments.to_string());
                     for root in crate::agent::evidence_window::roots_from_observation(
@@ -963,26 +879,36 @@ pub(crate) async fn run_tool_call_loop(
             }
         }
 
-        for (call, result) in tool_calls.iter().zip(individual_results.iter()) {
-            let _ = writeln!(
-                tool_results,
-                "<tool_result name=\"{}\">\n{}\n</tool_result>",
-                call.name, result
-            );
-        }
-
         if !silent {
             let _ = std::io::stdout().flush();
         }
 
-        // Add assistant message with tool calls + tool results to history.
-        // Native mode: use JSON-structured messages so convert_messages() can
-        // reconstruct proper OpenAI-format tool_calls and tool result messages.
-        // Prompt mode: use XML-based text format as before.
-        history.push(ChatMessage::assistant(assistant_history_content));
-        if native_tool_calls.is_empty() || text_tool_result_history {
+        // Serialize the entire exchange in one mode, after any decoding or repair.
+        if native_tool_calls.is_empty() {
+            native_tool_calls.extend(tool_calls.iter().enumerate().map(|(i, call)| ToolCall {
+                id: format!("call_{turn_id}_{iteration}_{i}"),
+                name: call.name.clone(),
+                arguments: call.arguments.to_string(),
+            }));
+        }
+        if !use_native_tools || text_tool_result_history {
+            let mut tool_results = String::new();
+            for (call, result) in tool_calls.iter().zip(&individual_results) {
+                let _ = writeln!(
+                    tool_results,
+                    "<tool_result name=\"{}\">\n{}\n</tool_result>",
+                    call.name, result
+                );
+            }
+            history.push(ChatMessage::assistant(
+                build_assistant_history_with_tool_calls(&visible_text, &native_tool_calls),
+            ));
             history.push(ChatMessage::user(format!("[Tool results]\n{tool_results}")));
         } else {
+            history.push(ChatMessage::assistant(build_native_assistant_history(
+                &visible_text,
+                &native_tool_calls,
+            )));
             for (native_call, result) in native_tool_calls.iter().zip(individual_results.iter()) {
                 history.push(ChatMessage::tool_with_call_id(&native_call.id, result));
             }
@@ -1009,8 +935,7 @@ pub(crate) async fn run_tool_call_loop(
         compact_between_samples(history, provider, active_model.as_str(), gate_extras).await?;
     }
 
-    let cap = tool_iteration_cap_reply(&last_visible, max_iterations);
-    let user_task = crate::agent::evidence_window::user_task_text(history);
+    let cap = format!("Stopped after {max_iterations} {TOOL_ITERATION_CAP_MARK}");
     let session_reply = if let Some(gap) =
         crate::agent::evidence_window::obligation_gap(&user_task, &evidence_cards, &read_roots)
     {
@@ -1018,8 +943,13 @@ pub(crate) async fn run_tool_call_loop(
     } else {
         cap
     };
-    history.push(ChatMessage::assistant(session_reply.clone()));
-    Ok(session_reply)
+    finish_turn(
+        history,
+        session_reply,
+        on_delta.as_ref(),
+        cancellation_token.as_ref(),
+    )
+    .await
 }
 
 fn native_tool_arguments_invalid(tool_call: &ToolCall) -> bool {
@@ -1032,34 +962,48 @@ fn native_tool_calls_unusable(tool_calls: &[ToolCall]) -> bool {
 
 const TOOL_ITERATION_CAP_MARK: &str = "tool iterations. This reply is incomplete.";
 
-/// VL-RAO-014: prose-only writeup samples must not return an empty success when the model
-/// emits tool calls; fall back to earlier visible text from the same turn when possible.
-const WRITEUP_SAMPLE_TOOL_CALL_NOTICE: &str = "Write-up round must answer in prose from prior observations; tool calls on this sample are ignored.";
+const WRITEUP_SAMPLE_TOOL_CALL_NOTICE: &str =
+    "The reply is incomplete: the model requested tools during the final write-up.";
+const DENIED_WITHOUT_WRITEUP: &str =
+    "A tool call was denied by policy. The model did not provide a final explanation.";
 
-fn finish_writeup_sample_reply(visible_text: &str, last_visible: &str) -> String {
-    let trimmed = visible_text.trim();
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
+/// Commit and publish the same final body. Intermediate tool drafts never reach this boundary.
+async fn finish_turn(
+    history: &mut Vec<ChatMessage>,
+    mut reply: String,
+    on_delta: Option<&tokio::sync::mpsc::Sender<String>>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<String> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ToolLoopCancelled.into());
     }
-    let prior = last_visible.trim();
-    if !prior.is_empty() {
-        return prior.to_string();
+    if reply.trim().is_empty() {
+        reply = "The reply is incomplete: the model did not provide a final answer.".into();
     }
-    WRITEUP_SAMPLE_TOOL_CALL_NOTICE.to_string()
+    if let Some(tx) = on_delta {
+        let mut chunk = String::new();
+        for word in reply.split_inclusive(char::is_whitespace) {
+            chunk.push_str(word);
+            if chunk.len() >= STREAM_CHUNK_MIN_CHARS
+                && tx.send(std::mem::take(&mut chunk)).await.is_err()
+            {
+                break;
+            }
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(ToolLoopCancelled.into());
+            }
+        }
+        if !chunk.is_empty() {
+            let _ = tx.send(chunk).await;
+        }
+    }
+    history.push(ChatMessage::assistant(reply.clone()));
+    Ok(reply)
 }
 
 /// True when `text` is the incomplete reply from the tool-iteration bound.
 pub(crate) fn reply_hit_tool_iteration_cap(text: &str) -> bool {
     text.contains(TOOL_ITERATION_CAP_MARK)
-}
-
-fn tool_iteration_cap_reply(last_visible: &str, max_iterations: usize) -> String {
-    let notice = format!("Stopped after {max_iterations} {TOOL_ITERATION_CAP_MARK}");
-    if last_visible.trim().is_empty() {
-        notice
-    } else {
-        format!("{last_visible}\n\n{notice}")
-    }
 }
 
 async fn compact_between_samples(
@@ -1814,7 +1758,7 @@ mod loop_e2e_tests {
     }
 
     #[tokio::test]
-    async fn iteration_cap_keeps_the_visible_reply() {
+    async fn iteration_cap_does_not_promote_tool_draft_to_answer() {
         let provider = Script::new(vec![call_with_text(
             "probe",
             "{}",
@@ -1827,7 +1771,7 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 1, None)
             .await
             .expect("cap returns text");
-        assert!(reply.contains("Gathered the citation."));
+        assert!(!reply.contains("Gathered the citation."));
         assert!(reply.contains("Stopped after 1 tool iterations"));
         let last = history
             .iter()
@@ -1998,12 +1942,13 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 6, None)
             .await
             .expect("writeup drops the shell");
-        assert!(reply.contains("Policy blocked the command."), "{reply}");
+        assert_eq!(reply, super::DENIED_WITHOUT_WRITEUP);
+        assert_eq!(history.last().unwrap().content, reply);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn evidence_writeup_sample_with_tool_call_returns_fallback() {
+    async fn evidence_writeup_tool_call_reports_incomplete_without_promoting_draft() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let provider = Script::new(vec![
             call_with_text(
@@ -2025,7 +1970,8 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 6, None)
             .await
             .expect("citation writeup with tool call");
-        assert!(reply.contains("Reading sample."), "{reply}");
+        assert_eq!(reply, super::WRITEUP_SAMPLE_TOOL_CALL_NOTICE);
+        assert_eq!(history.last().unwrap().content, reply);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -2187,7 +2133,7 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 6, None)
             .await
             .expect("writeup");
-        assert_eq!(reply, "not run");
+        assert_eq!(reply, super::WRITEUP_SAMPLE_TOOL_CALL_NOTICE);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         let seen = provider.seen.lock().expect("seen");
         let last = seen.last().expect("writeup sample");
@@ -2264,7 +2210,7 @@ mod loop_e2e_tests {
     }
 
     #[tokio::test]
-    async fn empty_citation_rewrite_stays_empty() {
+    async fn empty_citation_rewrite_is_reported_as_incomplete() {
         let provider = Script::new(vec![
             call("shell", r#"{"command":"head -5 /tmp/note.txt"}"#),
             ChatResponse {
@@ -2283,12 +2229,12 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &tools, 6, None)
             .await
             .expect("empty rewrite");
-        assert!(reply.trim().is_empty(), "{reply}");
+        assert!(reply.contains("incomplete"), "{reply}");
         assert!(!reply.contains("没有可展示的结论"));
     }
 
     #[tokio::test]
-    async fn empty_reply_without_obligation_stays_empty() {
+    async fn empty_reply_without_obligation_is_reported_as_incomplete() {
         let provider = Script::new(vec![ChatResponse {
             text: Some(String::new()),
             tool_calls: vec![],
@@ -2297,7 +2243,117 @@ mod loop_e2e_tests {
         let reply = drive(&provider, &mut history, &[], 4, None)
             .await
             .expect("empty");
-        assert!(reply.trim().is_empty(), "{reply}");
+        assert!(reply.contains("incomplete"), "{reply}");
+        assert_eq!(history.last().unwrap().content, reply);
+    }
+
+    #[tokio::test]
+    async fn native_dispatcher_pairs_text_fallback_with_its_result() {
+        let provider = Script::new(vec![
+            ChatResponse {
+                text: Some(
+                    "<tool_call>\n{\"name\":\"probe\",\"arguments\":{}}\n</tool_call>".into(),
+                ),
+                tool_calls: vec![],
+            },
+            ChatResponse {
+                text: Some("OK.".into()),
+                tool_calls: vec![],
+            },
+        ]);
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(OnceFail {
+            left: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })];
+        let mut history = vec![ChatMessage::user("Check the source.")];
+        let reply = drive_native(&provider, &mut history, &tools).await;
+        assert_eq!(reply, "OK.");
+        assert_eq!(*provider.tools_present.lock().unwrap(), vec![true, true]);
+        let seen = provider.seen.lock().unwrap();
+        let assistant = &seen[1][1];
+        let result = &seen[1][2];
+        let wire: serde_json::Value = serde_json::from_str(&assistant.content).unwrap();
+        assert_eq!(result.role, "tool");
+        assert_eq!(
+            wire["tool_calls"][0]["id"].as_str(),
+            result.tool_call_id.as_deref()
+        );
+    }
+
+    async fn drive_native(
+        provider: &Script,
+        history: &mut Vec<ChatMessage>,
+        tools: &[Box<dyn Tool>],
+    ) -> String {
+        let dispatcher = crate::agent::dispatcher::NativeToolDispatcher::default();
+        run_tool_call_loop(
+            provider,
+            history,
+            tools,
+            &NoopObserver,
+            "mock",
+            "mock-model",
+            0.0,
+            true,
+            None,
+            "cli",
+            &crate::config::MultimodalConfig::default(),
+            3,
+            None,
+            None,
+            Some(&dispatcher),
+            None,
+            None,
+            false,
+            render(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("tool and answer")
+    }
+
+    #[tokio::test]
+    async fn native_dispatcher_keeps_result_ids_aligned_after_invalid_arguments() {
+        let provider = Script::new(vec![ChatResponse {
+            text: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: "invalid".into(),
+                    name: "file_read".into(),
+                    arguments: "not-json".into(),
+                },
+                ToolCall {
+                    id: "valid".into(),
+                    name: "file_read".into(),
+                    arguments: r#"{"path":"fixture.txt"}"#.into(),
+                },
+            ],
+        }]);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountTool { hits: hits.clone() })];
+        let mut history = vec![ChatMessage::user("Consult the source.")];
+        drive_native(&provider, &mut history, &tools).await;
+        let seen = provider.seen.lock().unwrap();
+        let replies = &seen[1][2..];
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0].tool_call_id.as_deref(), Some("invalid"));
+        assert_eq!(replies[0].content, "invalid tool arguments JSON");
+        assert_eq!(replies[1].tool_call_id.as_deref(), Some("valid"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn final_delivery_preserves_the_full_multiline_body() {
+        let body = "First line.\n\nSecond line.\n";
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut history = vec![ChatMessage::user("Answer in two paragraphs.")];
+        let reply = super::finish_turn(&mut history, body.into(), Some(&tx), None)
+            .await
+            .unwrap();
+        assert_eq!(reply, body);
+        assert_eq!(history.last().unwrap().content, body);
+        assert_eq!(rx.recv().await.as_deref(), Some(body));
     }
 
     #[tokio::test]

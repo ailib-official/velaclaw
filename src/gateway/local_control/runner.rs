@@ -44,9 +44,11 @@ pub fn apply_chat_overrides(mut config: Config, req: &ChatApiRequest) -> Config 
         // Only honor protocol `provider/model` ids. Bare labels like `deepseek-chat`
         // from older UI session metadata must not clobber the configured default.
         if trimmed.contains('/') {
-            let (logical_id, provider) = resolve_chat_model_override(trimmed);
-            config.default_model = Some(logical_id);
-            config.default_provider = Some(provider);
+            let (logical_id, _) = resolve_chat_model_override(trimmed);
+            // Both the provider factory and the turn router consume this selection.
+            // A bare provider key would re-enter the removed legacy bootstrap.
+            config.default_model = Some(logical_id.clone());
+            config.default_provider = Some(logical_id);
         }
     }
     if let Some(temp) = req.temperature {
@@ -666,7 +668,7 @@ mod tests {
             updated.default_model.as_deref(),
             Some("deepseek/deepseek-v4-pro")
         );
-        assert_eq!(updated.default_provider.as_deref(), Some("deepseek"));
+        assert_eq!(updated.default_provider, updated.default_model);
         assert!((updated.default_temperature - 0.2).abs() < f64::EPSILON);
     }
 
@@ -774,7 +776,7 @@ metadata:
             updated.default_model.as_deref(),
             Some("nvidia/deepseek-ai/deepseek-v4-flash")
         );
-        assert_eq!(updated.default_provider.as_deref(), Some("nvidia"));
+        assert_eq!(updated.default_provider, updated.default_model);
     }
 
     #[test]

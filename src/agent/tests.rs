@@ -786,7 +786,7 @@ async fn turn_handles_empty_text_response() {
     let mut agent = build_agent_with(provider, vec![], Box::new(NativeToolDispatcher::default()));
 
     let response = agent.turn("hi").await.unwrap();
-    assert!(response.is_empty());
+    assert!(response.contains("incomplete"));
 }
 
 #[tokio::test]
@@ -798,9 +798,9 @@ async fn turn_handles_none_text_response() {
 
     let mut agent = build_agent_with(provider, vec![], Box::new(NativeToolDispatcher::default()));
 
-    // Should not panic — falls back to empty string
+    // Missing content is not a completed answer.
     let response = agent.turn("hi").await.unwrap();
-    assert!(response.is_empty());
+    assert!(response.contains("incomplete"));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

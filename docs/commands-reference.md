@@ -186,6 +186,11 @@ After the gateway is listening (default `http://127.0.0.1:3000`):
 
 Channel webhooks (`/whatsapp`, `/linq`, `/nextcloud-talk`) follow channel-specific verification; see [channels-reference.md](channels-reference.md).
 
+`POST /api/chat` returns the agent's final body. WebSocket chat delivers and, for saved
+sessions, persists that same body; tool progress is separate. If the model does not
+produce a final answer or the tool budget is exhausted, the body reports the incomplete
+turn rather than substituting a tool-round draft.
+
 Pairing flow example:
 
 ```bash

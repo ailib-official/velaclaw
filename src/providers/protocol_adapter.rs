@@ -71,6 +71,14 @@ impl ProtocolBackedProvider {
             self.telemetry_ref(),
         )
         .await
+        .inspect(|response| {
+            tracing::debug!(
+                content_bytes = response.content.len(),
+                reasoning_bytes = response.thinking.len(),
+                native_calls = response.tool_calls.len(),
+                "protocol chat response shape"
+            );
+        })
         .map_err(|e| anyhow::anyhow!("Protocol provider error: {e}"))
     }
 

@@ -352,7 +352,7 @@ pub(crate) async fn run_tool_call_loop(
                     let mut native_calls = resp.tool_calls;
                     let calls = if use_native_tools
                         && !native_calls.is_empty()
-                        && !(native_unusable && !disp_calls.is_empty())
+                        && (!native_unusable || disp_calls.is_empty())
                     {
                         // Include rejected arguments in the same position as their native ID.
                         // The admission gate emits a failed result without executing them.

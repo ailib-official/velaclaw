@@ -1964,7 +1964,10 @@ mod tests {
             .any(|m| m.role == "user" && m.content.contains("invalid format")));
         assert!(history
             .iter()
-            .any(|m| m.role == "tool" && m.content.contains("ok:fixed")));
+            .any(|m| m.role == "assistant" && m.content.contains("<tool_call>")));
+        assert!(history.iter().any(|m| m.role == "user"
+            && m.content.starts_with("[Tool results]")
+            && m.content.contains("ok:fixed")));
     }
 
     #[test]

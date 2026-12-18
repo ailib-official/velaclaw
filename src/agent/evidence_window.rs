@@ -988,11 +988,15 @@ fn list_only(user_text: &str) -> bool {
 
 fn content_verb(user_text: &str) -> bool {
     user_text.contains("读取")
+        || user_text.contains("读文件")
         || user_text.contains("检查")
         || user_text.contains("查看")
+        || user_text.contains("比较")
+        || user_text.contains("对比")
         || has_word(user_text, "read")
         || has_word(user_text, "check")
         || has_word(user_text, "inspect")
+        || has_word(user_text, "compare")
 }
 
 fn external_predicate(user_text: &str) -> bool {
@@ -1019,7 +1023,18 @@ fn has_named_target(user_text: &str) -> bool {
 }
 
 pub(crate) fn content_required(user_text: &str) -> bool {
-    !list_only(user_text) && has_named_target(user_text)
+    let task = obligation_text(user_text);
+    // Targets identify what to read; a name alone does not request a read.
+    // For example, a command operand or an output label can look like a project name.
+    !list_only(task)
+        && has_named_target(task)
+        && (content_verb(task)
+            || external_predicate(task)
+            || task.contains("最新")
+            || task.contains("状况")
+            || task.contains("状态")
+            || has_word(task, "latest")
+            || lower_has_phrase(task, "status of"))
 }
 
 pub(crate) fn external_required(user_text: &str) -> bool {
@@ -1591,6 +1606,16 @@ mod tests {
         assert!(!content_required(user));
         assert!(!external_required(user));
         assert!(obligation_gap(user, &[], &[]).is_none());
+    }
+
+    #[test]
+    fn a_named_command_operand_does_not_open_a_file_read_obligation() {
+        let task = "Run a command that prints project_alpha and quote the output.";
+        assert!(has_named_target(task));
+        assert!(obligation_gap(task, &[], &[]).is_none());
+        assert!(content_required(
+            "Run a command that prints project_alpha, then read the file project_alpha."
+        ));
     }
 
     #[test]

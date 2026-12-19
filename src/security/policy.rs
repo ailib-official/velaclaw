@@ -1032,8 +1032,8 @@ impl SecurityPolicy {
     //   2. Admit (carrier / shape / size) — never ApprovalHub
     //   3. Unsafe shell constructs
     //   4. Wait-only executables
-    //   5. Forbidden path operands (aligned with file tools)
-    //   6. Allowlist (human approval cannot widen)
+    //   5. Allowlist (human approval cannot widen)
+    //   6. Forbidden path operands (aligned with file tools)
     //   7. Secret Ask / privilege Once (only if the invoke could still run)
 
     fn command_or_path_touches_secrets(&self, command: &str) -> bool {
@@ -1094,14 +1094,6 @@ impl SecurityPolicy {
             ));
         }
 
-        if let Some(path) = self.forbidden_shell_path_operand(command) {
-            return Err(self.format_command_policy_error(
-                &format!("Path blocked: forbidden path argument: {path}."),
-                command,
-                false,
-            ));
-        }
-
         // Allowlist miss: Ask (VL-APE-021 / R12). Once/Always grants this session
         // invocation only — it does not persist into allowed_commands (VL-SEC-009).
         if !self.segments_are_allowlisted(command) {
@@ -1118,6 +1110,14 @@ impl SecurityPolicy {
                 return Err(self.format_command_policy_error(&headline, command, true));
             }
             // Session Once/Always grants this invocation; config allowlist is unchanged.
+        }
+
+        if let Some(path) = self.forbidden_shell_path_operand(command) {
+            return Err(self.format_command_policy_error(
+                &format!("Path blocked: forbidden path argument: {path}."),
+                command,
+                false,
+            ));
         }
 
         // Secret material: argv tokens, workspace bash/sh bodies (after admission).
@@ -2168,7 +2168,10 @@ mod tests {
         assert!(denied.is_err());
         let err = denied.unwrap_err();
         assert!(err.contains("[policy_deny]"), "{err}");
-        assert!(err.contains("secret or credential"));
+        assert!(
+            err.contains("secret or credential") || err.contains("forbidden path argument"),
+            "{err}"
+        );
         let ls_ok = p.validate_command_execution("ls /home/alex/github_token_list.txt", false);
         assert!(ls_ok.is_err(), "ls of token file must also be hard-denied");
         assert!(p

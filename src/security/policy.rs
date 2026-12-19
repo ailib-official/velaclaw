@@ -675,6 +675,18 @@ fn malformed_invocation_error(detail: &str) -> String {
     format!("{MALFORMED_INVOCATION_MARK}: {detail}.")
 }
 
+fn shell_operand_is_env_assignment(word: &str) -> bool {
+    word.contains('=')
+        && word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn shell_operand_strip_quotes(token: &str) -> &str {
+    token.trim_matches(|c| c == '"' || c == '\'')
+}
+
 /// Credential / PAT / key files the agent must never dump into tool results.
 /// Matches path **basenames** (and a few well-known relative paths), not raw substrings
 /// (`raid_rsa` must not trip `id_rsa`).
@@ -966,6 +978,54 @@ impl SecurityPolicy {
         }
     }
 
+    /// First path-like shell operand that fails [`Self::is_path_allowed`], if any.
+    ///
+    /// Same rules as file tools: forbidden prefixes, traversal, workspace confinement.
+    pub fn forbidden_shell_path_operand(&self, command: &str) -> Option<String> {
+        let mut normalized = command.to_string();
+        for sep in ["&&", "||"] {
+            normalized = normalized.replace(sep, "\x00");
+        }
+        for sep in ['\n', ';', '|'] {
+            normalized = normalized.replace(sep, "\x00");
+        }
+
+        for segment in normalized.split('\x00') {
+            let tokens: Vec<&str> = segment.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+
+            let mut idx = 0;
+            while idx < tokens.len() && shell_operand_is_env_assignment(tokens[idx]) {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+            idx += 1;
+
+            for token in &tokens[idx..] {
+                let candidate = shell_operand_strip_quotes(token);
+                if candidate.is_empty() || candidate.starts_with('-') || candidate.contains("://") {
+                    continue;
+                }
+
+                let looks_like_path = candidate.starts_with('/')
+                    || candidate.starts_with("./")
+                    || candidate.starts_with("../")
+                    || candidate.starts_with("~/")
+                    || candidate.contains('/');
+
+                if looks_like_path && !self.is_path_allowed(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
     // ── Command Execution Policy Gate ──────────────────────────────────────
     // Validation follows a strict precedence order:
     //   1. Read-only
@@ -973,7 +1033,8 @@ impl SecurityPolicy {
     //   3. Unsafe shell constructs
     //   4. Wait-only executables
     //   5. Allowlist (human approval cannot widen)
-    //   6. Secret Ask / privilege Once (only if the invoke could still run)
+    //   6. Forbidden path operands (aligned with file tools)
+    //   7. Secret Ask / privilege Once (only if the invoke could still run)
 
     fn command_or_path_touches_secrets(&self, command: &str) -> bool {
         command_touches_secret_material_in(command, Some(self.workspace_dir.as_path()))
@@ -1049,6 +1110,14 @@ impl SecurityPolicy {
                 return Err(self.format_command_policy_error(&headline, command, true));
             }
             // Session Once/Always grants this invocation; config allowlist is unchanged.
+        }
+
+        if let Some(path) = self.forbidden_shell_path_operand(command) {
+            return Err(self.format_command_policy_error(
+                &format!("Path blocked: forbidden path argument: {path}."),
+                command,
+                false,
+            ));
         }
 
         // Secret material: argv tokens, workspace bash/sh bodies (after admission).
@@ -1842,6 +1911,17 @@ mod tests {
     }
 
     #[test]
+    fn validate_command_blocks_forbidden_shell_path_operand() {
+        let mut p = full_policy();
+        p.workspace_only = false;
+        let cmd = "cat ~/.ssh/velaclaw-e2e-deny-probe-does-not-exist";
+        let err = p.validate_command_execution(cmd, false).unwrap_err();
+        assert!(err.contains("forbidden path argument"), "{err}");
+        assert!(err.contains(".ssh"), "{err}");
+        assert!(!err.contains("[needs_approval]"), "{err}");
+    }
+
+    #[test]
     fn wait_only_sleep_denied_even_if_allowlisted() {
         let mut p = full_policy();
         p.workspace_only = false;
@@ -2088,7 +2168,10 @@ mod tests {
         assert!(denied.is_err());
         let err = denied.unwrap_err();
         assert!(err.contains("[policy_deny]"), "{err}");
-        assert!(err.contains("secret or credential"));
+        assert!(
+            err.contains("secret or credential") || err.contains("forbidden path argument"),
+            "{err}"
+        );
         let ls_ok = p.validate_command_execution("ls /home/alex/github_token_list.txt", false);
         assert!(ls_ok.is_err(), "ls of token file must also be hard-denied");
         assert!(p

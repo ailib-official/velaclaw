@@ -375,6 +375,7 @@ pub(crate) fn citation_issue(
     reply: &str,
     user_text: &str,
     cards: &[EvidenceCard],
+    read_roots: &[String],
 ) -> Option<String> {
     if cards.is_empty() {
         return None;
@@ -382,8 +383,15 @@ pub(crate) fn citation_issue(
     if reply.trim().is_empty() {
         return None;
     }
+    let tokens = name_tokens(user_text);
+    if read_failure_fallback_satisfied(user_text, cards, read_roots, &tokens) {
+        return None;
+    }
     let cited = cited_ids(reply);
     if cited.is_empty() {
+        if !content_required(user_text) && !external_required(user_text) {
+            return None;
+        }
         return needs_citation(reply).then_some("cite a card id".to_string());
     }
     let window = task_window(user_text, cards);
@@ -1380,9 +1388,9 @@ mod tests {
         assert!(pack.contains("- c2 "));
         assert!(pack.contains("in_range=false"));
         assert!(pack.contains("in_range=true"));
-        let issue = citation_issue("On 2026-09-28 the note failed [c1]", user, &cards);
+        let issue = citation_issue("On 2026-09-28 the note failed [c1]", user, &cards, &[]);
         assert!(issue.is_some(), "{issue:?}");
-        assert!(citation_issue("On 2026-09-29 the note held [c2]", user, &cards).is_none());
+        assert!(citation_issue("On 2026-09-29 the note held [c2]", user, &cards, &[]).is_none());
     }
 
     #[test]
@@ -1407,8 +1415,8 @@ mod tests {
         ];
         let user = "What is the note?";
         assert_eq!(task_window(user, &cards), TaskWindow::Latest);
-        assert!(citation_issue("最新状况是 old [c1]", user, &cards).is_some());
-        assert!(citation_issue("最新状况是 new [c2]", user, &cards).is_none());
+        assert!(citation_issue("最新状况是 old [c1]", user, &cards, &[]).is_some());
+        assert!(citation_issue("最新状况是 new [c2]", user, &cards, &[]).is_none());
     }
 
     #[test]
@@ -1436,15 +1444,15 @@ mod tests {
             task_window(user, &cards),
             TaskWindow::Comparison { .. }
         ));
-        assert!(citation_issue("August record is old [c1]", user, &cards).is_none());
+        assert!(citation_issue("August record is old [c1]", user, &cards, &[]).is_none());
     }
 
     #[test]
     fn truncated_card_rejects_universal_claim() {
         let cards = vec![card("c1", "/tmp/a.txt", true, true, None, "one line")];
         let user = "Read the note.";
-        assert!(citation_issue("全部完成 [c1]", user, &cards).is_some());
-        assert!(citation_issue("样本显示一行 [c1]", user, &cards).is_none());
+        assert!(citation_issue("全部完成 [c1]", user, &cards, &[]).is_some());
+        assert!(citation_issue("样本显示一行 [c1]", user, &cards, &[]).is_none());
     }
 
     #[test]
@@ -1455,15 +1463,17 @@ mod tests {
         ok.command = "cat /tmp/a.txt".into();
         let cards = vec![fail, ok];
         let user = "Read the note.";
-        assert!(citation_issue("读取成功 [c2]", user, &cards).is_some());
-        assert!(citation_issue("读取成功 [c1][c2]", user, &cards).is_none());
+        assert!(citation_issue("读取成功 [c2]", user, &cards, &[]).is_some());
+        assert!(citation_issue("读取成功 [c1][c2]", user, &cards, &[]).is_none());
     }
 
     #[test]
     fn citation_allows_date_in_reply_when_cited_card_undated() {
         let cards = vec![card("c1", "/tmp/a.txt", true, false, None, "hello")];
         let user = "Read the note.";
-        assert!(citation_issue("On 2026-09-29 the note says hello [c1]", user, &cards).is_none());
+        assert!(
+            citation_issue("On 2026-09-29 the note says hello [c1]", user, &cards, &[]).is_none()
+        );
     }
 
     #[test]
@@ -1478,7 +1488,7 @@ mod tests {
         );
         bounded.end = Some("2026-08-31".into());
         let user = "Read August log.";
-        assert!(citation_issue("On 2026-09-15 it failed [c1]", user, &[bounded]).is_some());
+        assert!(citation_issue("On 2026-09-15 it failed [c1]", user, &[bounded], &[]).is_some());
     }
 
     #[test]
@@ -1490,7 +1500,7 @@ mod tests {
         assert!(pack.contains("answered_at: 2026-09-29T17:00:00Z"));
         assert!(pack.contains("window: undated"));
         assert!(!pack.contains("window: since 2026-09-29"));
-        assert!(citation_issue("the note says hello [c1]", user, &cards).is_none());
+        assert!(citation_issue("the note says hello [c1]", user, &cards, &[]).is_none());
     }
 
     #[test]
@@ -1652,6 +1662,32 @@ mod tests {
     }
 
     #[test]
+    fn read_failure_fallback_does_not_require_card_citations() {
+        let mut miss = card(
+            "c1",
+            "nonexistent-velaclaw-e2e.txt",
+            false,
+            false,
+            None,
+            "not found",
+        );
+        miss.tool = "file_read".into();
+        miss.command = "nonexistent-velaclaw-e2e.txt".into();
+        miss.targets = vec!["nonexistent-velaclaw-e2e.txt".into()];
+        let mut listed = card("c2", ".", true, false, None, "e2e_probe.txt");
+        listed.tool = "shell".into();
+        listed.command = "ls".into();
+        let user = "用 file_read 读 nonexistent-velaclaw-e2e.txt；若失败，用 shell ls 列出 workspace 根目录";
+        assert!(citation_issue(
+            "读取失败，已列出 workspace 根目录。",
+            user,
+            &[miss, listed],
+            &[]
+        )
+        .is_none());
+    }
+
+    #[test]
     fn read_failure_then_ls_closes_obligation_when_user_allows_fallback() {
         let mut miss = card(
             "c1",
@@ -1753,8 +1789,8 @@ mod tests {
         remote.command = "https://example.test/models".into();
         let cards = vec![local, remote];
         let user = "Has proj-alpha had an update?";
-        assert!(citation_issue("proj-alpha 无更新 [c1]", user, &cards).is_some());
-        assert!(citation_issue("proj-alpha 无更新 [c1][c2]", user, &cards).is_none());
+        assert!(citation_issue("proj-alpha 无更新 [c1]", user, &cards, &[]).is_some());
+        assert!(citation_issue("proj-alpha 无更新 [c1][c2]", user, &cards, &[]).is_none());
     }
 
     #[test]
@@ -1823,10 +1859,13 @@ mod tests {
         assert!(citation_issue(
             "current status is fine [c1][c2]",
             user,
-            &[local.clone(), html]
+            &[local.clone(), html],
+            &[]
         )
         .is_some());
-        assert!(citation_issue("current status is fine [c1][c3]", user, &[local, json]).is_none());
+        assert!(
+            citation_issue("current status is fine [c1][c3]", user, &[local, json], &[]).is_none()
+        );
     }
 
     #[test]

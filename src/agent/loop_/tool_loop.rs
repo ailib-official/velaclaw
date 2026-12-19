@@ -639,6 +639,7 @@ pub(crate) async fn run_tool_call_loop(
                             &final_text,
                             &user_task,
                             &evidence_cards,
+                            &read_roots,
                         )
                     })
                 {
